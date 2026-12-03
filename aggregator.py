@@ -1,0 +1,1075 @@
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass, replace
+from time import monotonic
+from typing import Any, Optional
+
+import aiohttp
+
+from .bangumi_client import (
+    BangumiClient,
+    BgmCharacterHit,
+    BgmPersonHit,
+    BgmSubjectHit,
+    _extract_infobox_values,
+)
+from .cache import ImageCache, TTLCache
+from .matching import fuzzy_score
+from .models import (
+    MATCH_CHARACTER,
+    MATCH_STUDIO,
+    MATCH_STUDIO_LIST,
+    MATCH_WORK,
+    SCOPE_AUTO,
+    SCOPE_CHARACTER,
+    SCOPE_STUDIO,
+    SCOPE_WORK,
+    GalgameCharacter,
+    GalgameWork,
+    LookupResult,
+    ParsedQuery,
+    SourceError,
+)
+from .settings import Settings
+from .text_utils import (
+    has_chinese_chars,
+    needs_chinese_translation,
+    normalize_for_match,
+)
+from .vndb_client import (
+    VndbCharacterHit,
+    VndbClient,
+    VndbProducerHit,
+    VndbVnHit,
+)
+from .ymgal_client import YmgalClient, YmgalSearchHit
+
+_COOLDOWN_SECONDS = 180.0
+_MIN_MATCH_SCORE = 0.42
+_MAX_IMAGE_BYTES = 10 * 1024 * 1024
+_IMAGE_MAGIC_PREFIXES = (
+    b"\xff\xd8\xff",  # JPEG
+    b"\x89PNG\r\n\x1a\n",  # PNG
+    b"GIF87a",
+    b"GIF89a",
+    b"RIFF",  # WEBP
+)
+_USER_AGENT = "invincibility707/astrbot_plugin_galgame"
+
+
+@dataclass(frozen=True)
+class _Candidate:
+    dimension: str  # work | character | studio
+    source: str  # ymgal | bangumi | vndb
+    score: float
+    popularity: float
+    payload: Any
+    matched_label: str = ""
+
+
+def _is_valid_image_bytes(content_type: str, data: bytes) -> bool:
+    if not data or len(data) < 16 or len(data) > _MAX_IMAGE_BYTES:
+        return False
+    ct = content_type.lower()
+    if ct.startswith("image/"):
+        return True
+    return any(data.startswith(sig) for sig in _IMAGE_MAGIC_PREFIXES)
+
+
+def _merge_work_chinese(base: GalgameWork, cn: GalgameWork) -> GalgameWork:
+    """将中文来源（月幕 / Bangumi）的数据融合进基础作品（如 VNDB），优先保留中文简介与角色信息。"""
+    title = cn.title if has_chinese_chars(cn.title) else (base.title or cn.title)
+    original_title = base.original_title or cn.original_title
+    developer = cn.developer if has_chinese_chars(cn.developer) else (base.developer or cn.developer)
+    developer_orig = base.developer_original or cn.developer_original
+
+    if cn.summary and (not base.summary or needs_chinese_translation(base.summary)):
+        summary = cn.summary
+    else:
+        summary = base.summary or cn.summary
+
+    # 按归一化角色名合并角色中文名、简介与 CV，同时保留基础来源（VNDB）的 NSFW 标记
+    cn_char_index: dict[str, GalgameCharacter] = {}
+    for ch in cn.characters:
+        for alias in (ch.original_name, ch.name):
+            key = normalize_for_match(alias)
+            if key and key not in cn_char_index:
+                cn_char_index[key] = ch
+
+    merged_chars: list[GalgameCharacter] = []
+    if base.characters:
+        for ch in base.characters:
+            matched_cn: Optional[GalgameCharacter] = None
+            for alias in (ch.name, ch.original_name):
+                key = normalize_for_match(alias)
+                if key and key in cn_char_index:
+                    matched_cn = cn_char_index[key]
+                    break
+            if matched_cn is not None:
+                c_name = (
+                    matched_cn.name
+                    if has_chinese_chars(matched_cn.name)
+                    else ch.name
+                )
+                c_orig = ch.original_name or matched_cn.original_name
+                if normalize_for_match(c_orig) == normalize_for_match(c_name):
+                    c_orig = ""
+                c_desc = (
+                    matched_cn.description
+                    if matched_cn.description
+                    and (not ch.description or needs_chinese_translation(ch.description))
+                    else (ch.description or matched_cn.description)
+                )
+                merged_chars.append(
+                    replace(
+                        ch,
+                        name=c_name,
+                        original_name=c_orig,
+                        cv=ch.cv or matched_cn.cv,
+                        description=c_desc,
+                        image_url=ch.image_url or matched_cn.image_url,
+                        is_nsfw_image=ch.is_nsfw_image or matched_cn.is_nsfw_image,
+                    )
+                )
+            else:
+                merged_chars.append(ch)
+    else:
+        merged_chars = list(cn.characters)
+
+    sources = tuple(dict.fromkeys((*cn.sources, *base.sources)))
+    source_urls = tuple(dict.fromkeys((*cn.source_urls, *base.source_urls)))
+    tags = cn.tags if (cn.tags and has_chinese_chars(" ".join(cn.tags))) else (base.tags or cn.tags)
+
+    return GalgameWork(
+        title=title,
+        original_title=original_title,
+        aliases=tuple(dict.fromkeys((*base.aliases, *cn.aliases))),
+        developer=developer,
+        developer_original=developer_orig,
+        release_date=base.release_date or cn.release_date,
+        rating=base.rating if base.rating is not None else cn.rating,
+        vote_count=base.vote_count or cn.vote_count,
+        tags=tags,
+        summary=summary,
+        cover_url=base.cover_url or cn.cover_url,
+        cover_is_nsfw=base.cover_is_nsfw or cn.cover_is_nsfw,
+        characters=tuple(merged_chars),
+        sources=sources,
+        source_urls=source_urls,
+        restricted=base.restricted if base.restricted is not None else cn.restricted,
+    )
+
+
+class GalgameAggregator:
+    """聚合月幕 Galgame、Bangumi 与 VNDB 的异步查询与图片下载服务。"""
+
+    def __init__(self, settings: Settings):
+        self.settings = settings
+        self.ymgal = YmgalClient(settings)
+        self.bangumi = BangumiClient(settings)
+        self.vndb = VndbClient(settings)
+
+        self._session: Optional[aiohttp.ClientSession] = None
+        self._source_cooldown_until: dict[str, float] = {}
+        self._query_cache: TTLCache[Optional[LookupResult]] = TTLCache(
+            ttl_seconds=settings.query_ttl_minutes * 60.0,
+            max_entries=128,
+        )
+        self._image_cache = ImageCache(
+            ttl_seconds=settings.image_ttl_minutes * 60.0,
+            max_entries=settings.image_max_entries,
+            max_bytes=settings.image_max_mib * 1024 * 1024,
+        )
+
+    async def _get_session(self) -> aiohttp.ClientSession:
+        if self._session is None or self._session.closed:
+            connector = aiohttp.TCPConnector(limit=16, ttl_dns_cache=300)
+            self._session = aiohttp.ClientSession(connector=connector)
+        return self._session
+
+    async def close(self) -> None:
+        self._query_cache.clear()
+        self._image_cache.clear()
+        self._source_cooldown_until.clear()
+        session, self._session = self._session, None
+        if session is not None and not session.closed:
+            await session.close()
+
+    def _enabled_sources(self) -> tuple[str, ...]:
+        if self.settings.source_strategy == "auto":
+            return ("ymgal", "bangumi", "vndb")
+        return (self.settings.source_strategy,)
+
+    def _is_multi_source(self) -> bool:
+        return self.settings.source_strategy == "auto"
+
+    def _in_cooldown(self, source: str) -> bool:
+        if not self._is_multi_source():
+            return False
+        until = self._source_cooldown_until.get(source, 0.0)
+        return monotonic() < until
+
+    def _mark_failed(self, source: str) -> None:
+        if self._is_multi_source():
+            self._source_cooldown_until[source] = monotonic() + _COOLDOWN_SECONDS
+
+    def _mark_ok(self, source: str) -> None:
+        self._source_cooldown_until.pop(source, None)
+
+    def _cache_key(self, parsed: ParsedQuery) -> str:
+        return "|".join(
+            (
+                self.settings.source_strategy,
+                self.settings.studio_query_mode,
+                "1" if self.settings.main_characters_only else "0",
+                str(self.settings.max_characters),
+                "1" if self.settings.hide_spoilers else "0",
+                parsed.scope,
+                normalize_for_match(parsed.keyword),
+            )
+        )
+
+    async def lookup(self, parsed: ParsedQuery) -> Optional[LookupResult]:
+        keyword = parsed.keyword.strip()
+        if not keyword:
+            return None
+
+        cache_key = self._cache_key(parsed)
+        cached = self._query_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        session = await self._get_session()
+        sources = self._enabled_sources()
+
+        candidates: list[_Candidate] = []
+        errors: list[tuple[str, SourceError]] = []
+
+        tasks: list[tuple[str, Any]] = []
+        want_work = parsed.scope in (SCOPE_AUTO, SCOPE_WORK)
+        want_char = parsed.scope in (SCOPE_AUTO, SCOPE_CHARACTER)
+        want_studio = parsed.scope in (SCOPE_AUTO, SCOPE_STUDIO)
+
+        if "ymgal" in sources and not self._in_cooldown("ymgal"):
+            if want_work or (want_studio and not self._is_multi_source()):
+                tasks.append(
+                    ("ymgal", self._search_ymgal_candidates(session, keyword, want_work, want_studio))
+                )
+        if "bangumi" in sources and not self._in_cooldown("bangumi"):
+            tasks.append(
+                (
+                    "bangumi",
+                    self._search_bangumi_candidates(
+                        session, keyword, want_work, want_char, want_studio
+                    ),
+                )
+            )
+        if "vndb" in sources and not self._in_cooldown("vndb"):
+            tasks.append(
+                (
+                    "vndb",
+                    self._search_vndb_candidates(
+                        session, keyword, want_work, want_char, want_studio
+                    ),
+                )
+            )
+
+        # 若在多源模式下全部处于冷却期，强制重置冷却重试一次
+        if not tasks and self._is_multi_source():
+            self._source_cooldown_until.clear()
+            tasks = [
+                ("ymgal", self._search_ymgal_candidates(session, keyword, want_work, want_studio)),
+                (
+                    "bangumi",
+                    self._search_bangumi_candidates(
+                        session, keyword, want_work, want_char, want_studio
+                    ),
+                ),
+                (
+                    "vndb",
+                    self._search_vndb_candidates(
+                        session, keyword, want_work, want_char, want_studio
+                    ),
+                ),
+            ]
+
+        raw_outcomes = await asyncio.gather(
+            *(coro for _, coro in tasks), return_exceptions=True
+        )
+        for (src, _), outcome in zip(tasks, raw_outcomes):
+            if isinstance(outcome, SourceError):
+                self._mark_failed(src)
+                errors.append((src, outcome))
+            elif isinstance(outcome, Exception):
+                self._mark_failed(src)
+                errors.append((src, SourceError(str(outcome))))
+            else:
+                self._mark_ok(src)
+                candidates.extend(outcome)
+
+        if not candidates:
+            if errors and len(errors) == len(tasks):
+                detail = "；".join(f"{src}: {err}" for src, err in errors)
+                raise SourceError(detail)
+            return None
+
+        ordered_candidates = self._rank_candidates(candidates, parsed.scope)
+        if not ordered_candidates:
+            return None
+
+        result: Optional[LookupResult] = None
+        for cand in ordered_candidates[:6]:
+            result = await self._resolve_candidate(session, cand)
+            if result is not None:
+                break
+
+        if result is not None:
+            self._query_cache.set(cache_key, result)
+        return result
+
+    async def _search_ymgal_candidates(
+        self,
+        session: aiohttp.ClientSession,
+        keyword: str,
+        want_work: bool,
+        want_studio: bool,
+    ) -> list[_Candidate]:
+        hits = await self.ymgal.search_games(session, keyword, limit=8)
+        candidates: list[_Candidate] = []
+        if want_work:
+            for idx, hit in enumerate(hits):
+                score = fuzzy_score(keyword, (hit.chinese_name, hit.name))
+                # 月幕搜索接口原生支持外号/别名直出（如「罚抄」命中 Rewrite）
+                if idx == 0 and len(normalize_for_match(keyword)) >= 2:
+                    score = max(score, 0.66)
+                if score >= _MIN_MATCH_SCORE:
+                    candidates.append(
+                        _Candidate(
+                            dimension=SCOPE_WORK,
+                            source="ymgal",
+                            score=score,
+                            popularity=100.0 - idx * 5.0,
+                            payload=hit,
+                            matched_label=hit.chinese_name or hit.name,
+                        )
+                    )
+        if want_studio:
+            seen_orgs: set[int] = set()
+            for hit in hits:
+                if hit.org_id and hit.org_id not in seen_orgs and hit.org_name:
+                    seen_orgs.add(hit.org_id)
+                    score = fuzzy_score(keyword, (hit.org_name,))
+                    if score >= _MIN_MATCH_SCORE:
+                        candidates.append(
+                            _Candidate(
+                                dimension=SCOPE_STUDIO,
+                                source="ymgal",
+                                score=score,
+                                popularity=50.0,
+                                payload=hit.org_id,
+                                matched_label=hit.org_name,
+                            )
+                        )
+        return candidates
+
+    async def _search_bangumi_candidates(
+        self,
+        session: aiohttp.ClientSession,
+        keyword: str,
+        want_work: bool,
+        want_char: bool,
+        want_studio: bool,
+    ) -> list[_Candidate]:
+        sub_tasks: list[tuple[str, Any]] = []
+        if want_work:
+            sub_tasks.append(("work", self.bangumi.search_subjects(session, keyword, limit=8)))
+        if want_char:
+            sub_tasks.append(("char", self.bangumi.search_characters(session, keyword, limit=6)))
+        if want_studio:
+            sub_tasks.append(("studio", self.bangumi.search_persons(session, keyword, limit=6)))
+
+        outcomes = await asyncio.gather(
+            *(coro for _, coro in sub_tasks), return_exceptions=True
+        )
+        errors: list[SourceError] = []
+        candidates: list[_Candidate] = []
+
+        for (kind, _), res in zip(sub_tasks, outcomes):
+            if isinstance(res, SourceError):
+                errors.append(res)
+                continue
+            if isinstance(res, Exception):
+                errors.append(SourceError(str(res)))
+                continue
+
+            if kind == "work":
+                for hit in res:
+                    assert isinstance(hit, BgmSubjectHit)
+                    score = fuzzy_score(keyword, (hit.name_cn, hit.name))
+                    if score < _MIN_MATCH_SCORE:
+                        continue
+                    # 明确是 Galgame/ADV 时给轻微加分，非 Galgame 普通游戏降权避免误匹配
+                    adjusted = score + (0.04 if hit.is_galgame_like else -0.06)
+                    adjusted = min(max(adjusted, 0.0), 1.0)
+                    if adjusted >= _MIN_MATCH_SCORE:
+                        candidates.append(
+                            _Candidate(
+                                dimension=SCOPE_WORK,
+                                source="bangumi",
+                                score=adjusted,
+                                popularity=float(hit.rank_total),
+                                payload=hit,
+                                matched_label=hit.name_cn or hit.name,
+                            )
+                        )
+
+            elif kind == "char":
+                # 对前 2 个命中角色补拉详情以便读取简体中文名与别名（search 接口不含 infobox）
+                top_hits: list[BgmCharacterHit] = list(res[:3])
+                detail_tasks = [
+                    self.bangumi.get_character_detail(session, h.character_id)
+                    for h in top_hits[:2]
+                ]
+                char_details = await asyncio.gather(*detail_tasks, return_exceptions=True)
+                for idx, hit in enumerate(top_hits):
+                    aliases = list(hit.aliases)
+                    if idx < len(char_details) and isinstance(char_details[idx], dict):
+                        extra = _extract_infobox_values(
+                            char_details[idx].get("infobox"),
+                            ("简体中文名", "别名", "纯假名", "罗马字"),
+                        )
+                        aliases.extend(extra)
+                    score = fuzzy_score(keyword, (hit.name, *aliases))
+                    if score >= _MIN_MATCH_SCORE:
+                        display = aliases[0] if aliases and has_chinese_chars(aliases[0]) else hit.name
+                        candidates.append(
+                            _Candidate(
+                                dimension=SCOPE_CHARACTER,
+                                source="bangumi",
+                                score=score,
+                                popularity=100.0 - idx * 10.0,
+                                payload=hit,
+                                matched_label=display,
+                            )
+                        )
+
+            elif kind == "studio":
+                # 仅考虑公司/团体(type==2)或含 producer/developer 职业的条目
+                studio_hits = [
+                    h
+                    for h in res
+                    if isinstance(h, BgmPersonHit)
+                    and (h.person_type == 2 or "producer" in h.career or "developer" in h.career)
+                ][:3]
+                detail_tasks = [
+                    self.bangumi.get_person_detail(session, h.person_id)
+                    for h in studio_hits[:2]
+                ]
+                person_details = await asyncio.gather(*detail_tasks, return_exceptions=True)
+                for idx, hit in enumerate(studio_hits):
+                    aliases = list(hit.aliases)
+                    if idx < len(person_details) and isinstance(person_details[idx], dict):
+                        extra = _extract_infobox_values(
+                            person_details[idx].get("infobox"),
+                            ("简体中文名", "别名"),
+                        )
+                        aliases.extend(extra)
+                    score = fuzzy_score(keyword, (hit.name, *aliases))
+                    if score >= _MIN_MATCH_SCORE:
+                        display = aliases[0] if aliases and has_chinese_chars(aliases[0]) else hit.name
+                        candidates.append(
+                            _Candidate(
+                                dimension=SCOPE_STUDIO,
+                                source="bangumi",
+                                score=score,
+                                popularity=80.0 - idx * 10.0,
+                                payload=hit,
+                                matched_label=display,
+                            )
+                        )
+
+        if errors and len(errors) == len(sub_tasks):
+            raise errors[0]
+        return candidates
+
+    async def _search_vndb_candidates(
+        self,
+        session: aiohttp.ClientSession,
+        keyword: str,
+        want_work: bool,
+        want_char: bool,
+        want_studio: bool,
+    ) -> list[_Candidate]:
+        sub_tasks: list[tuple[str, Any]] = []
+        if want_work:
+            sub_tasks.append(("work", self.vndb.search_vns(session, keyword, limit=8)))
+        if want_char:
+            sub_tasks.append(("char", self.vndb.search_characters(session, keyword, limit=6)))
+        if want_studio:
+            sub_tasks.append(("studio", self.vndb.search_producers(session, keyword, limit=6)))
+
+        outcomes = await asyncio.gather(
+            *(coro for _, coro in sub_tasks), return_exceptions=True
+        )
+        errors: list[SourceError] = []
+        candidates: list[_Candidate] = []
+
+        for (kind, _), res in zip(sub_tasks, outcomes):
+            if isinstance(res, SourceError):
+                errors.append(res)
+                continue
+            if isinstance(res, Exception):
+                errors.append(SourceError(str(res)))
+                continue
+
+            if kind == "work":
+                for hit in res:
+                    assert isinstance(hit, VndbVnHit)
+                    score = fuzzy_score(keyword, (hit.title, hit.original_title, *hit.aliases))
+                    if score >= _MIN_MATCH_SCORE:
+                        candidates.append(
+                            _Candidate(
+                                dimension=SCOPE_WORK,
+                                source="vndb",
+                                score=score,
+                                popularity=float(hit.vote_count),
+                                payload=hit,
+                                matched_label=hit.title,
+                            )
+                        )
+            elif kind == "char":
+                for hit in res:
+                    assert isinstance(hit, VndbCharacterHit)
+                    if not hit.vns:
+                        continue
+                    score = fuzzy_score(keyword, (hit.original_name, hit.name, *hit.aliases))
+                    if score >= _MIN_MATCH_SCORE:
+                        max_votes = max((int(v.get("votecount") or 0) for v in hit.vns), default=0)
+                        candidates.append(
+                            _Candidate(
+                                dimension=SCOPE_CHARACTER,
+                                source="vndb",
+                                score=score,
+                                popularity=float(max_votes),
+                                payload=hit,
+                                matched_label=hit.original_name or hit.name,
+                            )
+                        )
+            elif kind == "studio":
+                for idx, hit in enumerate(res):
+                    assert isinstance(hit, VndbProducerHit)
+                    score = fuzzy_score(keyword, (hit.name, hit.original_name, *hit.aliases))
+                    if score >= _MIN_MATCH_SCORE:
+                        candidates.append(
+                            _Candidate(
+                                dimension=SCOPE_STUDIO,
+                                source="vndb",
+                                score=score,
+                                popularity=200.0 - idx * 20.0,
+                                payload=hit,
+                                matched_label=hit.original_name or hit.name,
+                            )
+                        )
+
+        if errors and len(errors) == len(sub_tasks):
+            raise errors[0]
+        return candidates
+
+    def _rank_candidates(
+        self, candidates: list[_Candidate], requested_scope: str
+    ) -> list[_Candidate]:
+        filtered = (
+            candidates
+            if requested_scope == SCOPE_AUTO
+            else [c for c in candidates if c.dimension == requested_scope]
+        )
+        if not filtered:
+            return []
+
+        # 每个维度先选出各自的最优候选（同分优先中文数据源，再看热度）
+        source_priority = {"ymgal": 2, "bangumi": 1, "vndb": 0}
+        # 社团查询时 VNDB 专精视觉小说且收录全量 R18，优先于无 token 的 Bangumi
+        studio_source_priority = (
+            {"ymgal": 2, "bangumi": 2, "vndb": 1}
+            if self.settings.bangumi_access_token
+            else {"ymgal": 2, "vndb": 2, "bangumi": 0}
+        )
+
+        best_by_dim: dict[str, list[_Candidate]] = {}
+        for dim in (SCOPE_WORK, SCOPE_CHARACTER, SCOPE_STUDIO):
+            dim_items = [c for c in filtered if c.dimension == dim]
+            if not dim_items:
+                continue
+            prio_map = studio_source_priority if dim == SCOPE_STUDIO else source_priority
+            dim_items.sort(
+                key=lambda c: (
+                    round(c.score + prio_map.get(c.source, 0) * 0.025, 4),
+                    c.score,
+                    c.popularity,
+                ),
+                reverse=True,
+            )
+            best_by_dim[dim] = dim_items
+
+        if not best_by_dim:
+            return []
+        if requested_scope != SCOPE_AUTO:
+            return best_by_dim.get(requested_scope, [])
+
+        # 自动模式维度仲裁：分数明显更高者胜出；同分时优先作品，若角色与社团同为精确命中且角色所属作品冷门则优先社团
+        dim_rank = {SCOPE_WORK: 2, SCOPE_CHARACTER: 1, SCOPE_STUDIO: 0}
+        top_per_dim = [items[0] for items in best_by_dim.values()]
+        ordered = sorted(
+            top_per_dim,
+            key=lambda c: (c.score, dim_rank[c.dimension], c.popularity),
+            reverse=True,
+        )
+        if SCOPE_WORK in best_by_dim:
+            work_cand = best_by_dim[SCOPE_WORK][0]
+            if work_cand.score >= ordered[0].score - 0.04 and work_cand.score >= 0.85:
+                ordered.remove(work_cand)
+                ordered.insert(0, work_cand)
+        if (
+            ordered[0].dimension == SCOPE_CHARACTER
+            and SCOPE_STUDIO in best_by_dim
+        ):
+            studio_cand = best_by_dim[SCOPE_STUDIO][0]
+            if (
+                studio_cand.score >= 0.99
+                and studio_cand.score >= ordered[0].score - 0.01
+                and ordered[0].popularity < 300.0
+            ):
+                ordered.remove(studio_cand)
+                ordered.insert(0, studio_cand)
+
+        # 追加各维度次优候选，防止首个候选（如非游戏角色或无条目条目）解析为空时无回退
+        extras: list[_Candidate] = []
+        for top_cand in list(ordered):
+            for alt in best_by_dim.get(top_cand.dimension, [])[1:2]:
+                extras.append(alt)
+        return ordered + extras
+
+    def _pick_best_candidate(
+        self, candidates: list[_Candidate], requested_scope: str
+    ) -> Optional[_Candidate]:
+        ranked = self._rank_candidates(candidates, requested_scope)
+        return ranked[0] if ranked else None
+
+    async def _resolve_candidate(
+        self, session: aiohttp.ClientSession, cand: _Candidate
+    ) -> Optional[LookupResult]:
+        if cand.dimension == SCOPE_WORK:
+            work = await self._resolve_work_candidate(session, cand)
+            if work is None:
+                return None
+            return LookupResult(
+                match_type=MATCH_WORK,
+                matched_label=work.title,
+                work=work,
+            )
+
+        if cand.dimension == SCOPE_CHARACTER:
+            return await self._resolve_character_candidate(session, cand)
+
+        if cand.dimension == SCOPE_STUDIO:
+            return await self._resolve_studio_candidate(session, cand)
+
+        return None
+
+    async def _resolve_work_candidate(
+        self, session: aiohttp.ClientSession, cand: _Candidate
+    ) -> Optional[GalgameWork]:
+        main_only = self.settings.main_characters_only
+        max_chars = self.settings.max_characters
+        hide_spoilers = self.settings.hide_spoilers
+
+        work: Optional[GalgameWork] = None
+        if cand.source == "ymgal":
+            hit: YmgalSearchHit = cand.payload
+            work = await self.ymgal.get_work_detail(
+                session,
+                hit.gid,
+                org_name_hint=hit.org_name,
+                score_hint=hit.score,
+                main_only=main_only,
+                max_characters=max_chars,
+            )
+        elif cand.source == "bangumi":
+            hit_bgm: BgmSubjectHit = cand.payload
+            work = await self.bangumi.get_work_detail(
+                session,
+                hit_bgm.subject_id,
+                main_only=main_only,
+                max_characters=max_chars,
+            )
+        elif cand.source == "vndb":
+            hit_vn: VndbVnHit = cand.payload
+            work = await self.vndb.get_work_detail(
+                session,
+                hit_vn.vn_id,
+                hide_spoilers=hide_spoilers,
+                main_only=main_only,
+                max_characters=max_chars,
+            )
+            if work is not None and self._is_multi_source():
+                work = await self._enrich_vndb_work_with_chinese(session, work)
+        return work
+
+    async def _enrich_vndb_work_with_chinese(
+        self, session: aiohttp.ClientSession, work: GalgameWork
+    ) -> GalgameWork:
+        """在多源聚合模式下，尝试用月幕或 Bangumi 补齐 VNDB 作品的中文标题、简介与角色介绍。"""
+        query_terms = [
+            t
+            for t in dict.fromkeys((work.original_title, work.title))
+            if t
+        ]
+        if not query_terms:
+            return work
+
+        expected_names = (work.title, work.original_title, *work.aliases)
+        main_only = self.settings.main_characters_only
+        max_chars = self.settings.max_characters
+
+        # 1. 优先尝试月幕（纯中文含 R18）
+        if not self._in_cooldown("ymgal"):
+            try:
+                hits = await self.ymgal.search_games(session, query_terms[0], limit=5)
+                best_hit = max(
+                    hits,
+                    key=lambda h: fuzzy_score(h.name or h.chinese_name, expected_names),
+                    default=None,
+                )
+                if best_hit is not None:
+                    sim = max(
+                        fuzzy_score(best_hit.name, expected_names),
+                        fuzzy_score(best_hit.chinese_name, expected_names),
+                    )
+                    if sim >= 0.85:
+                        ym_work = await self.ymgal.get_work_detail(
+                            session,
+                            best_hit.gid,
+                            org_name_hint=best_hit.org_name,
+                            score_hint=best_hit.score,
+                            main_only=main_only,
+                            max_characters=max_chars,
+                        )
+                        if ym_work is not None:
+                            self._mark_ok("ymgal")
+                            work = _merge_work_chinese(work, ym_work)
+            except SourceError:
+                self._mark_failed("ymgal")
+
+        # 2. 若简介仍非中文，尝试用 Bangumi 补齐
+        if (
+            not self._in_cooldown("bangumi")
+            and (
+                not work.summary
+                or needs_chinese_translation(work.summary)
+                or any(needs_chinese_translation(c.description) for c in work.characters)
+            )
+        ):
+            try:
+                bgm_hits = await self.bangumi.search_subjects(session, query_terms[0], limit=5)
+                best_bgm = max(
+                    bgm_hits,
+                    key=lambda h: max(
+                        fuzzy_score(h.name, expected_names),
+                        fuzzy_score(h.name_cn, expected_names),
+                    ),
+                    default=None,
+                )
+                if best_bgm is not None:
+                    sim = max(
+                        fuzzy_score(best_bgm.name, expected_names),
+                        fuzzy_score(best_bgm.name_cn, expected_names),
+                    )
+                    if sim >= 0.88:
+                        bgm_work = await self.bangumi.get_work_detail(
+                            session,
+                            best_bgm.subject_id,
+                            main_only=main_only,
+                            max_characters=max_chars,
+                        )
+                        if bgm_work is not None:
+                            self._mark_ok("bangumi")
+                            work = _merge_work_chinese(work, bgm_work)
+            except SourceError:
+                self._mark_failed("bangumi")
+
+        return work
+
+    async def _bridge_bgm_character_to_vndb(
+        self,
+        session: aiohttp.ClientSession,
+        hit: BgmCharacterHit,
+        matched_label: str,
+    ) -> Optional[LookupResult]:
+        """当 Bangumi 角色条目关联的 R18 游戏被隐藏时，借用其原名/罗马音到 VNDB 检索对应作品。"""
+        detail = None
+        try:
+            detail = await self.bangumi.get_character_detail(session, hit.character_id)
+        except SourceError:
+            detail = None
+
+        query_names: list[str] = []
+        if detail:
+            for key in ("罗马字", "日文名", "纯假名", "别名", "简体中文名"):
+                query_names.extend(_extract_infobox_values(detail.get("infobox"), (key,)))
+        query_names.append(hit.name)
+        query_names.extend(hit.aliases)
+        deduped = list(dict.fromkeys(n.strip() for n in query_names if n and n.strip()))
+
+        for term in deduped[:4]:
+            try:
+                vndb_chars = await self.vndb.search_characters(session, term, limit=5)
+            except SourceError:
+                self._mark_failed("vndb")
+                return None
+            if not vndb_chars:
+                continue
+            best = max(
+                vndb_chars,
+                key=lambda c: fuzzy_score(term, (c.original_name, c.name, *c.aliases)),
+            )
+            sim = fuzzy_score(term, (best.original_name, best.name, *best.aliases))
+            if sim >= 0.80 and best.vns:
+                vndb_cand = _Candidate(
+                    dimension=SCOPE_CHARACTER,
+                    source="vndb",
+                    score=sim,
+                    popularity=0.0,
+                    payload=best,
+                    matched_label=matched_label or hit.name,
+                )
+                return await self._resolve_character_candidate(session, vndb_cand)
+        return None
+
+    async def _resolve_character_candidate(
+        self, session: aiohttp.ClientSession, cand: _Candidate
+    ) -> Optional[LookupResult]:
+        main_only = self.settings.main_characters_only
+        max_chars = self.settings.max_characters
+        hide_spoilers = self.settings.hide_spoilers
+
+        if cand.source == "bangumi":
+            hit: BgmCharacterHit = cand.payload
+            game_subjects = await self.bangumi.get_character_game_subjects(
+                session, hit.character_id
+            )
+            if not game_subjects:
+                # 若角色所属作品为 Bangumi 未登录隐藏的 R18 条目，在多源模式下自动用角色原名/罗马音桥接 VNDB
+                if self._is_multi_source() and not self._in_cooldown("vndb"):
+                    bridged = await self._bridge_bgm_character_to_vndb(
+                        session, hit, cand.matched_label
+                    )
+                    if bridged is not None:
+                        return bridged
+                return None
+            # 优先选取「主角」关联的游戏，并尽量选热度最高的本篇
+            top_subject_id = int(game_subjects[0]["id"])
+            work = await self.bangumi.get_work_detail(
+                session,
+                top_subject_id,
+                main_only=main_only,
+                max_characters=max_chars,
+                pinned_character_id=hit.character_id,
+            )
+            if work is None:
+                return None
+            return LookupResult(
+                match_type=MATCH_CHARACTER,
+                matched_label=cand.matched_label or hit.name,
+                work=work,
+            )
+
+        if cand.source == "vndb":
+            hit_v: VndbCharacterHit = cand.payload
+            vns = list(hit_v.vns)
+            if hide_spoilers:
+                non_spoiler = [v for v in vns if int(v.get("spoiler") or 0) == 0]
+                if non_spoiler:
+                    vns = non_spoiler
+            if not vns:
+                return None
+
+            role_prio = {"main": 0, "primary": 1, "side": 2, "appears": 3}
+            vns.sort(
+                key=lambda v: (
+                    role_prio.get(str(v.get("role") or ""), 4),
+                    -int(v.get("votecount") or 0),
+                )
+            )
+            chosen_vn_id = str(vns[0]["id"])
+            work = await self.vndb.get_work_detail(
+                session,
+                chosen_vn_id,
+                hide_spoilers=hide_spoilers,
+                main_only=main_only,
+                max_characters=max_chars,
+                pinned_char_id=hit_v.char_id,
+            )
+            if work is None:
+                return None
+            if self._is_multi_source():
+                work = await self._enrich_vndb_work_with_chinese(session, work)
+            return LookupResult(
+                match_type=MATCH_CHARACTER,
+                matched_label=cand.matched_label or hit_v.original_name or hit_v.name,
+                work=work,
+            )
+
+        return None
+
+    async def _resolve_studio_candidate(
+        self, session: aiohttp.ClientSession, cand: _Candidate
+    ) -> Optional[LookupResult]:
+        sort_mode = self.settings.studio_query_mode
+        main_only = self.settings.main_characters_only
+        max_chars = self.settings.max_characters
+        hide_spoilers = self.settings.hide_spoilers
+
+        if cand.source == "vndb":
+            producer: VndbProducerHit = cand.payload
+            hits = await self.vndb.get_producer_vns(
+                session,
+                producer.producer_id,
+                sort_mode="latest" if sort_mode == "latest" else "top_rated",
+                limit=8,
+            )
+            studio = self.vndb.build_studio_info(producer, hits)
+            if sort_mode == "list":
+                return LookupResult(
+                    match_type=MATCH_STUDIO_LIST,
+                    matched_label=studio.name,
+                    studio=studio,
+                )
+            if not hits:
+                return LookupResult(
+                    match_type=MATCH_STUDIO_LIST,
+                    matched_label=studio.name,
+                    studio=studio,
+                )
+            top_vn = hits[0]
+            work = await self.vndb.get_work_detail(
+                session,
+                top_vn.vn_id,
+                hide_spoilers=hide_spoilers,
+                main_only=main_only,
+                max_characters=max_chars,
+            )
+            if work is None:
+                return None
+            if self._is_multi_source():
+                work = await self._enrich_vndb_work_with_chinese(session, work)
+            others = studio.works[1:7]
+            return LookupResult(
+                match_type=MATCH_STUDIO,
+                matched_label=studio.name,
+                work=work,
+                studio=studio,
+                other_studio_works=others,
+            )
+
+        if cand.source == "bangumi":
+            person: BgmPersonHit = cand.payload
+            studio, subject_ids = await self.bangumi.build_studio_info(
+                session,
+                person,
+                sort_mode="latest" if sort_mode == "latest" else "top_rated",
+                limit=8,
+            )
+            if sort_mode == "list" or not subject_ids:
+                return LookupResult(
+                    match_type=MATCH_STUDIO_LIST,
+                    matched_label=studio.name,
+                    studio=studio,
+                )
+            work = await self.bangumi.get_work_detail(
+                session,
+                subject_ids[0],
+                main_only=main_only,
+                max_characters=max_chars,
+            )
+            if work is None:
+                return None
+            others = studio.works[1:7]
+            return LookupResult(
+                match_type=MATCH_STUDIO,
+                matched_label=studio.name,
+                work=work,
+                studio=studio,
+                other_studio_works=others,
+            )
+
+        if cand.source == "ymgal":
+            org_id = int(cand.payload)
+            studio = await self.ymgal.get_studio_info(session, org_id)
+            if studio is None:
+                return None
+            if sort_mode == "list" or not studio.works:
+                return LookupResult(
+                    match_type=MATCH_STUDIO_LIST,
+                    matched_label=studio.name,
+                    studio=studio,
+                )
+            first = studio.works[0]
+            gid_text = first.source_url.rsplit("GA", 1)[-1] if "GA" in first.source_url else ""
+            if not gid_text.isdigit():
+                return LookupResult(
+                    match_type=MATCH_STUDIO_LIST,
+                    matched_label=studio.name,
+                    studio=studio,
+                )
+            work = await self.ymgal.get_work_detail(
+                session,
+                int(gid_text),
+                org_name_hint=studio.name,
+                main_only=main_only,
+                max_characters=max_chars,
+            )
+            if work is None:
+                return None
+            return LookupResult(
+                match_type=MATCH_STUDIO,
+                matched_label=studio.name,
+                work=work,
+                studio=studio,
+                other_studio_works=studio.works[1:7],
+            )
+
+        return None
+
+    async def download_image(self, url: str) -> Optional[bytes]:
+        cleaned = url.strip()
+        if not cleaned or not cleaned.startswith(("http://", "https://")):
+            return None
+
+        async def _fetch(target_url: str) -> Optional[bytes]:
+            session = await self._get_session()
+            timeout = aiohttp.ClientTimeout(total=self.settings.request_timeout)
+            headers = {
+                "User-Agent": _USER_AGENT,
+                "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+            }
+            if "ymgal.games" in target_url:
+                headers["Referer"] = "https://www.ymgal.games/"
+            elif "bgm.tv" in target_url:
+                headers["Referer"] = "https://bgm.tv/"
+            try:
+                async with session.get(
+                    target_url,
+                    headers=headers,
+                    proxy=self.settings.proxy or None,
+                    timeout=timeout,
+                ) as resp:
+                    if resp.status != 200:
+                        return None
+                    data = await resp.read()
+                    content_type = resp.headers.get("Content-Type", "")
+                    return data if _is_valid_image_bytes(content_type, data) else None
+            except (aiohttp.ClientError, asyncio.TimeoutError):
+                return None
+
+        return await self._image_cache.get_or_fetch(cleaned, _fetch)

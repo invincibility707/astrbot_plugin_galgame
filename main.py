@@ -1,0 +1,603 @@
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import re
+from dataclasses import replace
+from typing import Any, Optional
+
+from astrbot.api import AstrBotConfig, logger
+from astrbot.api.event import AstrMessageEvent, MessageChain, filter
+from astrbot.api.message_components import Image, Node, Nodes, Plain
+from astrbot.api.star import Context, Star
+
+from .aggregator import GalgameAggregator
+from .cache import TTLCache
+from .matching import parse_gal_command
+from .models import (
+    MATCH_CHARACTER,
+    MATCH_STUDIO,
+    MATCH_STUDIO_LIST,
+    GalgameCharacter,
+    GalgameWork,
+    LookupResult,
+    RelatedWork,
+    SourceError,
+    StudioInfo,
+)
+from .settings import Settings
+from .text_utils import (
+    needs_chinese_translation,
+    normalize_for_match,
+    truncate_text,
+)
+
+PLUGIN_NAME = "基米 Galgame 助手"
+_JSON_FENCE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
+_TRANSLATE_TIMEOUT_SECONDS = 30.0
+
+
+def command_body(event: AstrMessageEvent) -> str:
+    """提取 /gal 后的完整查询文本，保留多词标题中的空格。"""
+    parts = event.get_message_str().split(maxsplit=1)
+    return parts[1].strip() if len(parts) == 2 else ""
+
+
+def _parse_json_object(raw_text: str) -> Optional[dict[str, Any]]:
+    if not raw_text:
+        return None
+    text = raw_text.strip()
+    fence = _JSON_FENCE.search(text)
+    if fence:
+        text = fence.group(1)
+    start = text.find("{")
+    end = text.rfind("}")
+    if start == -1 or end <= start:
+        return None
+    try:
+        parsed = json.loads(text[start : end + 1])
+    except ValueError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _extract_llm_text(resp: Any) -> str:
+    if resp is None:
+        return ""
+    for attr in ("completion_text", "text", "content"):
+        val = getattr(resp, attr, None)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    if isinstance(resp, str):
+        return resp.strip()
+    return ""
+
+
+class JimiGalgamePlugin(Star):
+    """基米 Galgame 助手：支持作品名、制作社团、角色模糊查询并以聊天记录返回。"""
+
+    def __init__(self, context: Context, config: Optional[AstrBotConfig] = None):
+        super().__init__(context)
+        self.settings = Settings.from_config(config)
+        self.aggregator = GalgameAggregator(self.settings)
+        self._query_slots = asyncio.Semaphore(self.settings.concurrency)
+        self._translation_cache: TTLCache[dict[str, str]] = TTLCache(
+            ttl_seconds=max(self.settings.query_ttl_minutes, 60) * 60.0,
+            max_entries=128,
+        )
+
+    @staticmethod
+    def _usage_text() -> str:
+        return (
+            f"{PLUGIN_NAME}\n"
+            "用法：/gal <关键词>（支持作品名、制作社团、角色名模糊查询）\n"
+            "可选指定范围：/gal 作品 <名称>、/gal 角色 <名称>、/gal 社团 <名称>\n"
+            "示例：/gal 千恋万花、/gal 柚子社、/gal 古河渚"
+        )
+
+    @filter.command("gal", alias={"galgame"})
+    async def gal_query(self, event: AstrMessageEvent):
+        """按作品名、制作社团或角色名模糊查询 Galgame 资料。"""
+        body = command_body(event)
+        if not body or len(body) > 100:
+            yield event.plain_result(self._usage_text())
+            return
+
+        parsed = parse_gal_command(body)
+        if not parsed.keyword:
+            yield event.plain_result(self._usage_text())
+            return
+
+        if self._query_slots.locked():
+            yield event.plain_result("Galgame 查询繁忙，请稍后再试。")
+            return
+
+        async with self._query_slots:
+            try:
+                result = await self.aggregator.lookup(parsed)
+            except SourceError as exc:
+                logger.warning(f"{PLUGIN_NAME}查询上游失败（{body}）：{exc}")
+                yield event.plain_result(
+                    "暂时无法连接 Galgame 数据库，请稍后再试或检查插件数据源与代理配置。"
+                )
+                return
+            except Exception as exc:
+                logger.exception(f"{PLUGIN_NAME}查询发生未预期异常（{body}）：{exc}")
+                yield event.plain_result("Galgame 查询过程出现异常，请稍后再试。")
+                return
+
+            if result is None:
+                yield event.plain_result(
+                    f"未找到与「{parsed.keyword}」匹配的 Galgame 作品、制作社团或角色，"
+                    "可以换用原名、常用译名或加上「作品 / 角色 / 社团」前缀再试。"
+                )
+                return
+
+            if self.settings.enable_llm_translate:
+                result = await self._translate_result_if_needed(event, result)
+
+            if result.match_type == MATCH_STUDIO_LIST and result.studio is not None:
+                async for reply in self._send_studio_list(event, result.studio):
+                    yield reply
+                return
+
+            if result.work is None:
+                yield event.plain_result(f"未找到「{parsed.keyword}」的完整作品资料。")
+                return
+
+            async for reply in self._send_work_result(event, result):
+                yield reply
+
+    async def _call_astrbot_llm(
+        self, event: AstrMessageEvent, system_prompt: str, user_prompt: str
+    ) -> str:
+        umo = getattr(event, "unified_msg_origin", None)
+
+        # 优先使用 AstrBot v4 推荐接口：get_current_chat_provider_id + llm_generate
+        get_pid = getattr(self.context, "get_current_chat_provider_id", None)
+        llm_generate = getattr(self.context, "llm_generate", None)
+        if callable(get_pid) and callable(llm_generate):
+            try:
+                provider_id = await get_pid(umo=umo)
+                if provider_id:
+                    resp = await asyncio.wait_for(
+                        llm_generate(
+                            chat_provider_id=provider_id,
+                            prompt=user_prompt,
+                            system_prompt=system_prompt,
+                        ),
+                        timeout=_TRANSLATE_TIMEOUT_SECONDS,
+                    )
+                    text = _extract_llm_text(resp)
+                    if text:
+                        return text
+            except TypeError:
+                # 兼容不接受 system_prompt 参数的 llm_generate 版本
+                try:
+                    provider_id = await get_pid(umo=umo)
+                    if provider_id:
+                        resp = await asyncio.wait_for(
+                            llm_generate(
+                                chat_provider_id=provider_id,
+                                prompt=f"{system_prompt}\n\n{user_prompt}",
+                            ),
+                            timeout=_TRANSLATE_TIMEOUT_SECONDS,
+                        )
+                        text = _extract_llm_text(resp)
+                        if text:
+                            return text
+                except Exception as exc:
+                    logger.warning(f"{PLUGIN_NAME}调用 llm_generate 翻译失败：{exc}")
+            except Exception as exc:
+                logger.warning(f"{PLUGIN_NAME}调用 llm_generate 翻译失败：{exc}")
+
+        # 兼容旧版 AstrBot：get_using_provider_async / get_using_provider
+        provider = None
+        get_prov_async = getattr(self.context, "get_using_provider_async", None)
+        if callable(get_prov_async):
+            try:
+                provider = await get_prov_async(umo=umo)
+            except Exception:
+                provider = None
+        if provider is None:
+            get_prov = getattr(self.context, "get_using_provider", None)
+            if callable(get_prov):
+                try:
+                    provider = get_prov(umo=umo)
+                except TypeError:
+                    try:
+                        provider = get_prov()
+                    except Exception:
+                        provider = None
+                except Exception:
+                    provider = None
+
+        text_chat = getattr(provider, "text_chat", None)
+        if callable(text_chat):
+            try:
+                resp = await asyncio.wait_for(
+                    text_chat(prompt=user_prompt, system_prompt=system_prompt),
+                    timeout=_TRANSLATE_TIMEOUT_SECONDS,
+                )
+                return _extract_llm_text(resp)
+            except Exception as exc:
+                logger.warning(f"{PLUGIN_NAME}调用 text_chat 翻译失败：{exc}")
+
+        return ""
+
+    async def _translate_result_if_needed(
+        self, event: AstrMessageEvent, result: LookupResult
+    ) -> LookupResult:
+        """将英文/日文简介与角色介绍合并为单次 JSON 请求翻译为简体中文。"""
+        to_translate: dict[str, str] = {}
+        context_title = ""
+
+        if result.work is not None:
+            work = result.work
+            context_title = work.title
+            if work.summary and needs_chinese_translation(work.summary):
+                to_translate["summary"] = truncate_text(work.summary, 1400)
+            for idx, char in enumerate(work.characters):
+                if char.description and needs_chinese_translation(char.description):
+                    to_translate[f"c{idx}"] = truncate_text(char.description, 700)
+
+        if result.studio is not None and result.match_type == MATCH_STUDIO_LIST:
+            context_title = result.studio.name
+            if result.studio.description and needs_chinese_translation(
+                result.studio.description
+            ):
+                to_translate["studio_desc"] = truncate_text(
+                    result.studio.description, 900
+                )
+
+        if not to_translate:
+            return result
+
+        payload_str = json.dumps(to_translate, ensure_ascii=False, sort_keys=True)
+        cache_key = hashlib.sha256(payload_str.encode("utf-8")).hexdigest()
+        translated = self._translation_cache.get(cache_key)
+
+        if translated is None:
+            system_prompt = (
+                "你是一位熟悉 Galgame（视觉小说）文化的专业中日英翻译。"
+                "请将输入的 JSON 对象中所有字符串值翻译为自然流畅、简明准确的简体中文。"
+                "要求：保留原 JSON 的全部键名；角色名、社团名和作品专有名词尽量使用中文圈通用译名；"
+                "不要添加任何额外解释或剧透；只输出合法的 JSON 对象。"
+            )
+            user_prompt = (
+                f"当前作品/社团参考名：{context_title}\n"
+                f"请翻译以下 JSON 字段值：\n{payload_str}"
+            )
+            raw_reply = await self._call_astrbot_llm(event, system_prompt, user_prompt)
+            parsed_obj = _parse_json_object(raw_reply)
+            if not parsed_obj:
+                return result
+            translated = {
+                k: str(v).strip()
+                for k, v in parsed_obj.items()
+                if k in to_translate and isinstance(v, str) and v.strip()
+            }
+            if translated:
+                self._translation_cache.set(cache_key, translated)
+
+        if not translated:
+            return result
+
+        new_work = result.work
+        if new_work is not None:
+            new_summary = translated.get("summary") or new_work.summary
+            new_chars = tuple(
+                replace(
+                    char,
+                    description=translated.get(f"c{idx}") or char.description,
+                )
+                for idx, char in enumerate(new_work.characters)
+            )
+            new_work = replace(new_work, summary=new_summary, characters=new_chars)
+
+        new_studio = result.studio
+        if new_studio is not None and "studio_desc" in translated:
+            new_studio = replace(new_studio, description=translated["studio_desc"])
+
+        return replace(result, work=new_work, studio=new_studio)
+
+    def _format_work_header(self, result: LookupResult) -> str:
+        assert result.work is not None
+        work = result.work
+        lines: list[str] = [f"《{work.title}》"]
+
+        if (
+            work.original_title
+            and normalize_for_match(work.original_title)
+            != normalize_for_match(work.title)
+        ):
+            lines.append(f"原名：{work.original_title}")
+
+        if work.developer:
+            dev_line = work.developer
+            if (
+                work.developer_original
+                and normalize_for_match(work.developer_original)
+                != normalize_for_match(work.developer)
+            ):
+                dev_line = f"{work.developer}（{work.developer_original}）"
+            lines.append(f"制作社团：{dev_line}")
+
+        if work.release_date:
+            lines.append(f"发售日期：{work.release_date}")
+
+        if work.rating is not None:
+            vote_str = f"（{work.vote_count} 人评分）" if work.vote_count > 0 else ""
+            lines.append(f"评分：{work.rating:.1f} / 10{vote_str}")
+
+        if work.tags:
+            lines.append(f"标签：{' / '.join(work.tags)}")
+
+        if result.match_type == MATCH_CHARACTER and result.matched_label:
+            lines.append(f"命中方式：通过角色「{result.matched_label}」定位")
+        elif result.match_type == MATCH_STUDIO and result.matched_label:
+            mode_label = (
+                "最新发售作品"
+                if self.settings.studio_query_mode == "latest"
+                else "高人气代表作"
+            )
+            lines.append(f"命中方式：通过制作社团「{result.matched_label}」匹配{mode_label}")
+
+        if result.other_studio_works:
+            other_names = []
+            for item in result.other_studio_works[:6]:
+                year = item.release_date[:4] if len(item.release_date) >= 4 else ""
+                other_names.append(f"{item.title}({year})" if year else item.title)
+            lines.append(f"同社团其他代表作：{'、'.join(other_names)}")
+
+        lines.append("")
+        summary = truncate_text(work.summary, self.settings.max_summary_length)
+        lines.append("【剧情简介】")
+        lines.append(summary or "暂无剧情简介。")
+
+        if self.settings.include_source_link and work.source_urls:
+            link_parts = [f"{name} {url}" for name, url in work.source_urls]
+            lines.append("")
+            lines.append("数据来源：" + " | ".join(link_parts))
+        elif work.sources:
+            lines.append("")
+            lines.append("数据来源：" + " / ".join(work.sources))
+
+        return "\n".join(lines)
+
+    def _format_character_text(
+        self, char: GalgameCharacter, *, nsfw_filtered: bool = False
+    ) -> str:
+        role_prefix = f"【{char.role}】" if char.role else "【角色】"
+        lines: list[str] = [f"{role_prefix}{char.name}"]
+        if (
+            char.original_name
+            and normalize_for_match(char.original_name)
+            != normalize_for_match(char.name)
+        ):
+            lines.append(f"原名：{char.original_name}")
+        if char.cv:
+            lines.append(f"配音：{char.cv}")
+
+        bio = truncate_text(char.description, self.settings.max_character_bio_length)
+        if bio:
+            lines.append("")
+            lines.append(bio)
+        else:
+            lines.append("")
+            lines.append("暂无角色介绍。")
+
+        if nsfw_filtered:
+            lines.append("（角色立绘已按安全设置过滤）")
+
+        return "\n".join(lines)
+
+    async def _download_work_images(
+        self, work: GalgameWork
+    ) -> tuple[Optional[bytes], bool, list[tuple[GalgameCharacter, Optional[bytes], bool]]]:
+        """并发下载宣传图与各主要角色立绘，并遵守 NSFW 过滤开关。"""
+        cover_filtered = bool(
+            self.settings.include_cover_image
+            and self.settings.filter_nsfw_images
+            and work.cover_is_nsfw
+            and work.cover_url
+        )
+        cover_url = (
+            work.cover_url
+            if self.settings.include_cover_image and not cover_filtered
+            else ""
+        )
+
+        char_plan: list[tuple[GalgameCharacter, str, bool]] = []
+        for char in work.characters[: self.settings.max_characters]:
+            c_filtered = bool(
+                self.settings.include_character_images
+                and self.settings.filter_nsfw_images
+                and char.is_nsfw_image
+                and char.image_url
+            )
+            c_url = (
+                char.image_url
+                if self.settings.include_character_images and not c_filtered
+                else ""
+            )
+            char_plan.append((char, c_url, c_filtered))
+
+        sem = asyncio.Semaphore(4)
+
+        async def _guarded_download(url: str) -> Optional[bytes]:
+            if not url:
+                return None
+            async with sem:
+                return await self.aggregator.download_image(url)
+
+        tasks = [_guarded_download(cover_url)] + [
+            _guarded_download(c_url) for _, c_url, _ in char_plan
+        ]
+        downloaded = await asyncio.gather(*tasks)
+        cover_bytes = downloaded[0]
+        char_results = [
+            (char, img_bytes, c_filtered)
+            for (char, _, c_filtered), img_bytes in zip(char_plan, downloaded[1:])
+        ]
+        return cover_bytes, cover_filtered, char_results
+
+    async def _send_work_result(self, event: AstrMessageEvent, result: LookupResult):
+        assert result.work is not None
+        work = result.work
+        header_text = self._format_work_header(result)
+        cover_bytes, cover_filtered, char_items = await self._download_work_images(work)
+
+        use_forward = (
+            self.settings.qq_forward and event.get_platform_name() == "aiocqhttp"
+        )
+        self_id = str(event.get_self_id() or "10000")
+
+        if use_forward:
+            nodes: list[Node] = [
+                Node(uin=self_id, name=PLUGIN_NAME, content=[Plain(header_text)])
+            ]
+
+            if cover_bytes is not None:
+                nodes.append(
+                    Node(
+                        uin=self_id,
+                        name=work.title[:24] or PLUGIN_NAME,
+                        content=[
+                            Plain(f"【作品宣传图】{work.title}"),
+                            Image.fromBytes(cover_bytes),
+                        ],
+                    )
+                )
+            elif cover_filtered:
+                nodes.append(
+                    Node(
+                        uin=self_id,
+                        name=PLUGIN_NAME,
+                        content=[
+                            Plain(f"【作品宣传图】{work.title}（已按安全设置过滤敏感封面图）")
+                        ],
+                    )
+                )
+
+            for char, img_bytes, c_filtered in char_items:
+                c_text = self._format_character_text(char, nsfw_filtered=c_filtered)
+                c_content: list[Any] = [Plain(c_text)]
+                if img_bytes is not None:
+                    c_content.append(Image.fromBytes(img_bytes))
+                sender_name = (
+                    char.name[:24]
+                    if self.settings.use_character_name_as_sender
+                    else PLUGIN_NAME
+                )
+                nodes.append(Node(uin=self_id, name=sender_name, content=c_content))
+
+            try:
+                await event.send(MessageChain([Nodes(nodes)]))
+                return
+            except Exception as exc:
+                logger.warning(f"{PLUGIN_NAME} QQ 合并转发发送失败，将降级为普通消息：{exc}")
+
+        # 非 QQ 平台、关闭合并转发，或合并转发失败时的降级图文回复
+        chain: list[Any] = [Plain(header_text)]
+        if cover_bytes is not None:
+            chain.append(Image.fromBytes(cover_bytes))
+        if char_items:
+            char_lines = ["\n\n【主要角色】"]
+            for char, _, c_filtered in char_items:
+                cv_part = f"（CV：{char.cv}）" if char.cv else ""
+                brief = truncate_text(char.description, 80)
+                if brief:
+                    char_lines.append(f"· {char.name}{cv_part}：{brief}")
+                else:
+                    char_lines.append(f"· {char.name}{cv_part}")
+                if c_filtered:
+                    char_lines[-1] += " [立绘已过滤]"
+            chain.append(Plain("\n".join(char_lines)))
+        yield event.chain_result(chain)
+
+    async def _send_studio_list(self, event: AstrMessageEvent, studio: StudioInfo):
+        lines: list[str] = [f"【制作社团】{studio.name}"]
+        if (
+            studio.original_name
+            and normalize_for_match(studio.original_name)
+            != normalize_for_match(studio.name)
+        ):
+            lines.append(f"原名：{studio.original_name}")
+        if studio.description:
+            lines.append("")
+            lines.append(truncate_text(studio.description, self.settings.max_summary_length))
+        if self.settings.include_source_link and studio.source_url:
+            lines.append("")
+            lines.append(f"数据来源：{studio.source} {studio.source_url}")
+        header_text = "\n".join(lines)
+
+        works = list(studio.works[:8])
+        sem = asyncio.Semaphore(4)
+
+        async def _dl(item: RelatedWork) -> tuple[RelatedWork, Optional[bytes], bool]:
+            filtered = bool(
+                self.settings.include_cover_image
+                and self.settings.filter_nsfw_images
+                and item.is_nsfw_image
+                and item.cover_url
+            )
+            if not self.settings.include_cover_image or filtered or not item.cover_url:
+                return item, None, filtered
+            async with sem:
+                return item, await self.aggregator.download_image(item.cover_url), False
+
+        work_items = await asyncio.gather(*(_dl(w) for w in works))
+
+        use_forward = (
+            self.settings.qq_forward and event.get_platform_name() == "aiocqhttp"
+        )
+        self_id = str(event.get_self_id() or "10000")
+
+        if use_forward:
+            nodes = [Node(uin=self_id, name=PLUGIN_NAME, content=[Plain(header_text)])]
+            for idx, (item, img_bytes, filtered) in enumerate(work_items, start=1):
+                w_lines = [f"{idx}. 《{item.title}》"]
+                if (
+                    item.original_title
+                    and normalize_for_match(item.original_title)
+                    != normalize_for_match(item.title)
+                ):
+                    w_lines.append(f"原名：{item.original_title}")
+                meta = []
+                if item.release_date:
+                    meta.append(f"发售：{item.release_date}")
+                if item.rating is not None:
+                    meta.append(f"评分：{item.rating:.1f}/10")
+                if meta:
+                    w_lines.append(" | ".join(meta))
+                if self.settings.include_source_link and item.source_url:
+                    w_lines.append(item.source_url)
+                if filtered:
+                    w_lines.append("（封面图已按安全设置过滤）")
+                content: list[Any] = [Plain("\n".join(w_lines))]
+                if img_bytes is not None:
+                    content.append(Image.fromBytes(img_bytes))
+                nodes.append(Node(uin=self_id, name=studio.name[:24], content=content))
+
+            try:
+                await event.send(MessageChain([Nodes(nodes)]))
+                return
+            except Exception as exc:
+                logger.warning(f"{PLUGIN_NAME}社团列表 QQ 合并转发失败，将降级发送：{exc}")
+
+        fallback_lines = [header_text]
+        if works:
+            fallback_lines.append("\n【代表作品】")
+            for idx, item in enumerate(works, start=1):
+                year = item.release_date[:4] if len(item.release_date) >= 4 else ""
+                rating = f" · {item.rating:.1f}分" if item.rating is not None else ""
+                fallback_lines.append(
+                    f"{idx}. 《{item.title}》" + (f"（{year}）" if year else "") + rating
+                )
+        yield event.plain_result("\n".join(fallback_lines))
+
+    async def terminate(self):
+        self._translation_cache.clear()
+        await self.aggregator.close()

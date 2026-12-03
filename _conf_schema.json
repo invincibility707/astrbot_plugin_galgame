@@ -1,0 +1,183 @@
+{
+  "source": {
+    "description": "数据源与网络",
+    "type": "object",
+    "items": {
+      "strategy": {
+        "description": "数据源策略",
+        "type": "string",
+        "options": ["auto", "ymgal", "bangumi", "vndb"],
+        "labels": [
+          "多源聚合（推荐：月幕 / Bangumi 中文优先 + VNDB 兜底）",
+          "仅月幕 Galgame（纯中文库）",
+          "仅 Bangumi（中文简介与角色）",
+          "仅 VNDB（全量收录含 R18）"
+        ],
+        "default": "auto",
+        "hint": "推荐使用多源聚合：优先展示中文简介与角色资料，同时以 VNDB 兜底全量 R18 作品与社团/角色关联。"
+      },
+      "bangumi_access_token": {
+        "description": "Bangumi Access Token（选填）",
+        "type": "string",
+        "default": "",
+        "hint": "选填。留空时 Bangumi 仅返回全年龄条目；填写个人 Access Token 可解锁 Bangumi 上的 R18/NSFW Galgame 条目。"
+      },
+      "ymgal_client_id": {
+        "description": "月幕 Galgame Client ID",
+        "type": "string",
+        "default": "ymgal",
+        "hint": "月幕 Galgame 开放 API 的 OAuth client_id，默认使用官方公开凭证。"
+      },
+      "ymgal_client_secret": {
+        "description": "月幕 Galgame Client Secret",
+        "type": "string",
+        "default": "luna0327",
+        "hint": "月幕 Galgame 开放 API 的 OAuth client_secret，默认使用官方公开凭证。"
+      },
+      "proxy": {
+        "description": "HTTP 代理地址（选填）",
+        "type": "string",
+        "default": "",
+        "hint": "选填。如服务器无法直连 VNDB 或月幕，可填写 HTTP 代理（例如 http://127.0.0.1:7890）。"
+      },
+      "request_timeout": {
+        "description": "请求超时时间（秒）",
+        "type": "int",
+        "default": 15,
+        "hint": "单个上游 API 或图片请求的超时秒数，可设为 5–60。"
+      },
+      "enable_llm_translate": {
+        "description": "英文/日文简介自动调用大模型翻译",
+        "type": "bool",
+        "default": true,
+        "hint": "当仅获取到英文或日文简介/角色介绍（如 VNDB 兜底）时，自动调用 AstrBot 当前大模型翻译为简体中文；翻译失败时自动回退原文。"
+      }
+    }
+  },
+  "search": {
+    "description": "查询与匹配",
+    "type": "object",
+    "items": {
+      "studio_query_mode": {
+        "description": "按制作社团查询时的返回方式",
+        "type": "string",
+        "options": ["top_rated", "latest", "list"],
+        "labels": [
+          "评分/热度最高代表作（首条附社团其他代表作列表）",
+          "最新发售作品（首条附社团其他代表作列表）",
+          "社团简介与热门代表作列表（每部一条含封面）"
+        ],
+        "default": "top_rated",
+        "hint": "控制查询制作社团（如 /gal 柚子社）时的返回内容。"
+      },
+      "main_characters_only": {
+        "description": "仅展示主要角色",
+        "type": "bool",
+        "default": true,
+        "hint": "开启后优先且仅展示主角与主要角色，过滤次要配角与客串。"
+      },
+      "max_characters": {
+        "description": "最多展示角色数",
+        "type": "int",
+        "default": 8,
+        "hint": "单次查询最多附带的角色消息条数（一个角色一条消息）。可设为 0–20，设为 0 不附带角色介绍。"
+      },
+      "max_summary_length": {
+        "description": "剧情简介最大字数",
+        "type": "int",
+        "default": 500,
+        "hint": "作品剧情简介超过此长度时自动截断。可设为 100–2000。"
+      },
+      "max_character_bio_length": {
+        "description": "角色介绍最大字数",
+        "type": "int",
+        "default": 300,
+        "hint": "单个角色介绍超过此长度时自动截断。可设为 60–1000。"
+      }
+    }
+  },
+  "display": {
+    "description": "消息与安全",
+    "type": "object",
+    "items": {
+      "qq_forward": {
+        "description": "使用 QQ 合并转发聊天记录",
+        "type": "bool",
+        "default": true,
+        "hint": "适用于 OneBot v11（aiocqhttp）群聊和私聊。关闭或在其他平台时自动降级为普通图文回复。"
+      },
+      "include_cover_image": {
+        "description": "附上作品宣传图",
+        "type": "bool",
+        "default": true,
+        "hint": "开启后在第二条消息附上作品封面/宣传图。"
+      },
+      "include_character_images": {
+        "description": "附上角色立绘",
+        "type": "bool",
+        "default": true,
+        "hint": "开启后在每条角色介绍消息中附上对应角色立绘。"
+      },
+      "filter_nsfw_images": {
+        "description": "过滤敏感/露骨图片",
+        "type": "bool",
+        "default": true,
+        "hint": "默认拦截明确标记为高色情/暴力风险的图片，以降低 QQ 群风控和合并转发发送失败概率。"
+      },
+      "hide_spoilers": {
+        "description": "隐藏剧透内容与剧透角色",
+        "type": "bool",
+        "default": true,
+        "hint": "开启后会剔除简介中的剧透标记内容，并过滤高剧透等级角色。"
+      },
+      "include_source_link": {
+        "description": "显示数据来源链接",
+        "type": "bool",
+        "default": true,
+        "hint": "在作品信息末尾附上数据来源站点页面链接。"
+      },
+      "use_character_name_as_sender": {
+        "description": "角色消息以角色名作为发送者昵称",
+        "type": "bool",
+        "default": true,
+        "hint": "开启后，聊天记录中每个角色介绍节点的发送者名称显示为该角色名。"
+      }
+    }
+  },
+  "cache": {
+    "description": "缓存与并发",
+    "type": "object",
+    "items": {
+      "query_ttl_minutes": {
+        "description": "查询结果缓存有效期（分钟）",
+        "type": "int",
+        "default": 60,
+        "hint": "相同关键词在有效期内直接复用缓存结果。可设为 0–1440，0 关闭查询缓存。"
+      },
+      "image_ttl_minutes": {
+        "description": "图片素材缓存有效期（分钟）",
+        "type": "int",
+        "default": 1440,
+        "hint": "宣传图与角色立绘内存缓存有效期。可设为 0–10080，0 关闭图片缓存。"
+      },
+      "image_max_entries": {
+        "description": "图片缓存最大张数",
+        "type": "int",
+        "default": 128,
+        "hint": "达到上限时自动淘汰最久未使用的图片。可设为 0–512，0 关闭图片缓存。"
+      },
+      "image_max_mib": {
+        "description": "图片缓存最大体积（MiB）",
+        "type": "int",
+        "default": 32,
+        "hint": "达到体积上限时自动淘汰最久未使用的图片。可设为 0–128，0 关闭图片缓存。"
+      },
+      "concurrency": {
+        "description": "同时查询并发上限",
+        "type": "int",
+        "default": 2,
+        "hint": "可设为 1–8。达到上限时，新查询会收到稍后再试的提示。"
+      }
+    }
+  }
+}
