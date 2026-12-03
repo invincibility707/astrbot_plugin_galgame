@@ -282,12 +282,14 @@ class TestSettingsAndSchema(unittest.TestCase):
         self.assertEqual(set(schema.keys()), {"source", "search", "display", "cache"})
         self.assertIn("studio_work_sort", schema["search"]["items"])
         self.assertIn("studio_max_works", schema["search"]["items"])
+        self.assertIn("character_max_results", schema["search"]["items"])
         self.assertIn("character_max_works", schema["search"]["items"])
 
         defaults = Settings.from_config({})
         self.assertEqual(defaults.source_strategy, "auto")
         self.assertEqual(defaults.studio_work_sort, "top_rated")
         self.assertEqual(defaults.studio_max_works, 10)
+        self.assertEqual(defaults.character_max_results, 5)
         self.assertEqual(defaults.character_max_works, 5)
         self.assertEqual(defaults.max_characters, 8)
         self.assertTrue(defaults.qq_forward)
@@ -300,6 +302,7 @@ class TestSettingsAndSchema(unittest.TestCase):
             "search": {
                 "studio_query_mode": "latest",
                 "studio_max_works": 99,
+                "character_max_results": 99,
                 "character_max_works": 0,
                 "max_characters": 99,
                 "max_summary_length": 10,
@@ -312,6 +315,7 @@ class TestSettingsAndSchema(unittest.TestCase):
         self.assertEqual(s.request_timeout, 60)
         self.assertEqual(s.studio_work_sort, "latest")
         self.assertEqual(s.studio_max_works, 20)
+        self.assertEqual(s.character_max_results, 10)
         self.assertEqual(s.character_max_works, 1)
         self.assertEqual(s.max_characters, 20)
         self.assertEqual(s.max_summary_length, 100)
@@ -1568,6 +1572,259 @@ class TestPluginCommands(unittest.IsolatedAsyncioTestCase):
         assert hint is not None
         self.assertEqual(hint.alias_names, ("ムラサメ",))
         self.assertEqual(hint.work_hints, ("千恋*万花",))
+
+    async def test_gal_character_multiple_matches_sent_as_forward_chat_history_with_batched_translate(self):
+        # 命中多位高相关 Galgame 角色时，合并为一条 QQ 聊天记录（头节点 + 一位角色一节点），英文简介合并单次 LLM 翻译
+        llm_reply = json.dumps(
+            {
+                "p0": "在原七海是主角的妹妹，性格贴心但其实很会照顾人。",
+                "p1": "七海千秋是超高校级的游戏玩家。",
+            },
+            ensure_ascii=False,
+        )
+        ctx = Context(llm_reply=llm_reply)
+        plugin = JimiGalgamePlugin(ctx, {})
+        agg = plugin.aggregator
+
+        p1 = CharacterProfile(
+            name="在原七海",
+            original_name="Arihara Nanami",
+            cv="くすはら ゆい",
+            gender="女",
+            description="The protagonist's younger sister who is always caring and reliable.",
+            image_url="https://example.com/nanami1.png",
+            appearances=(
+                CharacterAppearance(
+                    title="RIDDLE JOKER",
+                    original_title="RIDDLE JOKER",
+                    release_date="2018-03-30",
+                    role="主要角色",
+                ),
+            ),
+            sources=("VNDB",),
+            source_urls=(("VNDB", "https://vndb.org/c64676"),),
+        )
+        p2 = CharacterProfile(
+            name="七海千秋",
+            original_name="Nanami Chiaki",
+            cv="花澤 香菜",
+            gender="女",
+            description="The Ultimate Gamer who loves playing every genre of video games.",
+            image_url="https://example.com/nanami2.png",
+            appearances=(
+                CharacterAppearance(
+                    title="超级弹丸论破2 再见绝望学园",
+                    original_title="スーパーダンガンロンパ2",
+                    release_date="2012-07-26",
+                    role="主要角色",
+                ),
+            ),
+            sources=("VNDB",),
+            source_urls=(("VNDB", "https://vndb.org/c10435"),),
+        )
+        agg.lookup = AsyncMock(
+            return_value=LookupResult(
+                match_type=MATCH_CHARACTER_PROFILE,
+                matched_label=p1.name,
+                character=p1,
+                characters=(p1, p2),
+            )
+        )
+        agg.download_image = AsyncMock(return_value=b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+
+        ev = AstrMessageEvent("/gal角色 七海", platform="aiocqhttp")
+        replies = [r async for r in plugin.gal_character(ev)]
+        # QQ 合并转发通过 event.send 发送，不再额外 yield 普通回复
+        self.assertEqual(replies, [])
+        self.assertEqual(len(ev.sent_chains), 1)
+        nodes_comp = ev.sent_chains[0].chain[0]
+        self.assertIsInstance(nodes_comp, Nodes)
+        # 节点 1 为汇总头 + 后面 2 个角色节点 = 共 3 个节点
+        self.assertEqual(len(nodes_comp.nodes), 3)
+        header_text = nodes_comp.nodes[0].content[0].text
+        self.assertIn("共匹配到 2 位", header_text)
+        self.assertIn("在原七海", header_text)
+        self.assertIn("七海千秋", header_text)
+        # 每个角色节点的发送者名称为角色名，正文已翻译为中文且附带立绘
+        self.assertEqual(nodes_comp.nodes[1].name, "在原七海")
+        self.assertIn("在原七海是主角的妹妹", nodes_comp.nodes[1].content[0].text)
+        self.assertIsInstance(nodes_comp.nodes[1].content[1], Image)
+        self.assertEqual(nodes_comp.nodes[2].name, "七海千秋")
+        self.assertIn("超高校级的游戏玩家", nodes_comp.nodes[2].content[0].text)
+        self.assertIsInstance(nodes_comp.nodes[2].content[1], Image)
+        # 两位角色的英文介绍合并在单次 LLM 调用内完成
+        self.assertEqual(ctx.llm_calls, 1)
+
+        await plugin.terminate()
+
+    async def test_gal_character_multi_fallback_when_forward_disabled_or_failed(self):
+        plugin = JimiGalgamePlugin(
+            Context(),
+            {"source": {"enable_llm_translate": False}, "display": {"qq_forward": True}},
+        )
+        agg = plugin.aggregator
+        p1 = CharacterProfile(
+            name="小木曾雪菜",
+            original_name="小木曽 雪菜",
+            description="峰城大附属学园的学园偶像。",
+            image_url="https://example.com/setsuna.png",
+            appearances=(CharacterAppearance(title="白色相簿2", role="主要角色"),),
+            sources=("VNDB",),
+        )
+        p2 = CharacterProfile(
+            name="天羽雪菜",
+            description="另一位同名角色。",
+            appearances=(CharacterAppearance(title="测试作品", role="主要角色"),),
+            sources=("VNDB",),
+        )
+        agg.lookup = AsyncMock(
+            return_value=LookupResult(
+                match_type=MATCH_CHARACTER_PROFILE,
+                matched_label=p1.name,
+                character=p1,
+                characters=(p1, p2),
+            )
+        )
+        agg.download_image = AsyncMock(return_value=b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+
+        ev = AstrMessageEvent("/gal角色 雪菜", platform="aiocqhttp")
+        ev.fail_send = True
+        replies = [r async for r in plugin.gal_character(ev)]
+        self.assertEqual(len(replies), 1)
+        kind, chain = replies[0]
+        self.assertEqual(kind, "chain")
+        self.assertIn("【角色】小木曾雪菜", chain[0].text)
+        self.assertIn("【其他匹配角色】", chain[0].text)
+        self.assertIn("天羽雪菜（《测试作品》）", chain[0].text)
+        self.assertIsInstance(chain[1], Image)
+
+        await plugin.terminate()
+
+    async def test_aggregator_multi_character_smart_filter_dedup_and_max_results(self):
+        # 场景1：跨源去重 + 保留高相关多角色 + 过滤冷门杂项
+        agg = GalgameAggregator(Settings.from_config({"search": {"character_max_results": 5}}))
+        agg._get_session = AsyncMock(return_value=object())
+        agg.baike.resolve = AsyncMock(return_value=None)
+        agg.ymgal.search_games = AsyncMock(return_value=[])
+
+        from astrbot_plugin_galgame.bangumi_client import BgmCharacterHit
+
+        agg.bangumi.search_characters = AsyncMock(
+            return_value=[
+                BgmCharacterHit(
+                    character_id=1001,
+                    name="小木曽雪菜",
+                    aliases=("小木曾雪菜",),
+                    summary="白学女主。",
+                    image_url="",
+                    nsfw=False,
+                    collects=800,
+                ),
+                BgmCharacterHit(
+                    character_id=1002,
+                    name="天羽雪菜",
+                    aliases=("天羽雪菜",),
+                    summary="另一部作品女主。",
+                    image_url="",
+                    nsfw=False,
+                    collects=90,
+                ),
+                BgmCharacterHit(
+                    character_id=1003,
+                    name="冷门雪菜路人",
+                    aliases=(),
+                    summary="",
+                    image_url="",
+                    nsfw=False,
+                    collects=2,
+                ),
+            ]
+        )
+        agg.vndb.search_characters = AsyncMock(
+            return_value=[
+                # 与 Bangumi 1001 为同一角色，应跨源去重
+                VndbCharacterHit(
+                    char_id="c111",
+                    name="Ogiso Setsuna",
+                    original_name="小木曽 雪菜",
+                    aliases=(),
+                    description="",
+                    sex="女",
+                    birthday="",
+                    height="",
+                    image_url="",
+                    is_nsfw_image=False,
+                    vns=({"id": "v2920", "title": "WHITE ALBUM 2", "votecount": 5000, "role": "primary", "spoiler": 0},),
+                ),
+                # 冷门 3 票杂项，应被智能过滤
+                VndbCharacterHit(
+                    char_id="c999",
+                    name="Obscure Yukina",
+                    original_name="雪菜 路人",
+                    aliases=(),
+                    description="",
+                    sex="女",
+                    birthday="",
+                    height="",
+                    image_url="",
+                    is_nsfw_image=False,
+                    vns=({"id": "v9999", "title": "Obscure VN", "votecount": 3, "role": "primary", "spoiler": 0},),
+                ),
+            ]
+        )
+
+        async def _fake_bgm_profile(session, cid, max_works=5):
+            if cid == 1001:
+                return CharacterProfile(
+                    name="小木曾雪菜",
+                    original_name="小木曽雪菜",
+                    appearances=(CharacterAppearance(title="WHITE ALBUM 2", original_title="WHITE ALBUM 2", role="主角"),),
+                    sources=("Bangumi",),
+                    source_urls=(("Bangumi", "https://bgm.tv/character/1001"),),
+                )
+            if cid == 1002:
+                return CharacterProfile(
+                    name="天羽雪菜",
+                    original_name="天羽雪菜",
+                    appearances=(CharacterAppearance(title="另一部作品", role="主角"),),
+                    sources=("Bangumi",),
+                    source_urls=(("Bangumi", "https://bgm.tv/character/1002"),),
+                )
+            return None
+
+        agg.bangumi.get_character_profile = _fake_bgm_profile
+        agg.bangumi.get_character_detail = AsyncMock(return_value=None)
+        agg.vndb.get_character_profile = AsyncMock(
+            return_value=CharacterProfile(
+                name="小木曽 雪菜",
+                original_name="Ogiso Setsuna",
+                appearances=(CharacterAppearance(title="WHITE ALBUM 2", original_title="WHITE ALBUM 2", role="主角"),),
+                sources=("VNDB",),
+                source_urls=(("VNDB", "https://vndb.org/c111"),),
+            )
+        )
+
+        res = await agg.lookup(parse_gal_command("角色 雪菜"))
+        self.assertIsNotNone(res)
+        assert res is not None
+        # 去重掉重复的 VNDB 小木曽雪菜、过滤掉冷门 2 收藏/3 票路人，恰好保留 2 位高相关角色
+        self.assertEqual([c.name for c in res.characters], ["小木曾雪菜", "天羽雪菜"])
+        await agg.close()
+
+        # 场景2：character_max_results=1 时只返回 1 位角色
+        agg_one = GalgameAggregator(Settings.from_config({"search": {"character_max_results": 1}}))
+        agg_one._get_session = AsyncMock(return_value=object())
+        agg_one.baike.resolve = AsyncMock(return_value=None)
+        agg_one.ymgal.search_games = AsyncMock(return_value=[])
+        agg_one.bangumi.search_characters = agg.bangumi.search_characters
+        agg_one.vndb.search_characters = AsyncMock(return_value=[])
+        agg_one.bangumi.get_character_profile = _fake_bgm_profile
+
+        res_one = await agg_one.lookup(parse_gal_command("角色 雪菜"))
+        self.assertIsNotNone(res_one)
+        assert res_one is not None
+        self.assertEqual([c.name for c in res_one.characters], ["小木曾雪菜"])
+        await agg_one.close()
 
 
 if __name__ == "__main__":

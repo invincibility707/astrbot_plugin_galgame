@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import math
 from dataclasses import dataclass, replace
 from time import monotonic
 from typing import Any, Awaitable, Callable, Optional
@@ -277,6 +278,7 @@ class GalgameAggregator:
                 self.settings.source_strategy,
                 self.settings.studio_work_sort,
                 str(self.settings.studio_max_works),
+                str(self.settings.character_max_results),
                 str(self.settings.character_max_works),
                 "1" if self.settings.main_characters_only else "0",
                 str(self.settings.max_characters),
@@ -395,11 +397,16 @@ class GalgameAggregator:
 
         result: Optional[LookupResult] = None
         chosen_cand: Optional[_Candidate] = None
-        for cand in ordered_candidates[:8]:
-            result = await self._resolve_candidate(session, cand, keyword=keyword)
-            if result is not None:
-                chosen_cand = cand
-                break
+        if parsed.scope == SCOPE_CHARACTER:
+            result, chosen_cand = await self._resolve_character_candidates(
+                session, ordered_candidates, keyword=keyword
+            )
+        else:
+            for cand in ordered_candidates[:8]:
+                result = await self._resolve_candidate(session, cand, keyword=keyword)
+                if result is not None:
+                    chosen_cand = cand
+                    break
 
         if result is not None and chosen_cand is not None:
             # 若存在上游数据源报错且当前仅为低置信度/未校验回退结果，则不写入长缓存，避免污染后续重试
@@ -410,6 +417,169 @@ class GalgameAggregator:
             if not is_degraded:
                 self._query_cache.set(cache_key, result)
         return result
+
+    @staticmethod
+    def _candidate_identity(cand: _Candidate) -> tuple[str, str]:
+        if cand.source == "vndb" and isinstance(cand.payload, VndbCharacterHit):
+            return ("vndb", cand.payload.char_id)
+        if cand.source == "bangumi" and isinstance(cand.payload, BgmCharacterHit):
+            return ("bangumi", str(cand.payload.character_id))
+        if cand.source == "ymgal" and isinstance(cand.payload, tuple) and cand.payload:
+            return ("ymgal", str(cand.payload[0]))
+        return (cand.source, normalize_for_match(cand.matched_label))
+
+    @staticmethod
+    def _should_include_extra_character(primary: _Candidate, cand: _Candidate) -> bool:
+        """判断次优角色候选是否具备足够的相关度与热度，值得与首位合并为多角色聊天记录。"""
+        if cand.score < 0.78 or cand.score < primary.score - 0.18:
+            return False
+        if cand.via_llm and not cand.work_verified:
+            return False
+
+        def _is_obscure(c: _Candidate) -> bool:
+            if c.source == "bangumi":
+                return c.popularity < 15.0
+            if c.source == "vndb":
+                return c.popularity < 50.0
+            return False
+
+        def _is_dominant(c: _Candidate) -> bool:
+            if c.score < 0.98:
+                return False
+            if c.work_verified:
+                return True
+            if c.source == "bangumi":
+                return c.popularity >= 80.0
+            if c.source == "vndb":
+                return c.popularity >= 200.0
+            return c.popularity >= 100.0
+
+        # 若首位是压倒性热门精确命中（如「丛雨」-> 千恋万花），过滤冷门前缀杂项（如 3 票「叢雨 あゆ」）
+        if _is_dominant(primary):
+            if _is_obscure(cand):
+                return False
+            if cand.source == primary.source:
+                ratio = 0.05 if cand.source == "bangumi" else 0.02
+                if cand.popularity < primary.popularity * ratio:
+                    return False
+            return cand.score >= 0.82
+
+        # 首位为常见名/部分匹配（如「七海」「雪菜」「真白」）时，保留同样具备热度的多角色
+        if not _is_obscure(primary) and _is_obscure(cand):
+            return False
+        return True
+
+    @staticmethod
+    def _is_same_character_profile(a: CharacterProfile, b: CharacterProfile) -> bool:
+        """跨源角色去重：相同来源链接，或归一化角色名一致且关联作品重合/全名一致。"""
+        urls_a = {u for _, u in a.source_urls if u}
+        urls_b = {u for _, u in b.source_urls if u}
+        if urls_a and urls_b and (urls_a & urls_b):
+            return True
+
+        names_a = {
+            normalize_for_match(n) for n in (a.name, a.original_name) if n
+        } - {""}
+        names_b = {
+            normalize_for_match(n) for n in (b.name, b.original_name) if n
+        } - {""}
+        shared_names = names_a & names_b
+        if not shared_names:
+            return False
+
+        titles_a = [
+            t for app in a.appearances for t in (app.title, app.original_title) if t
+        ]
+        titles_b = [
+            t for app in b.appearances for t in (app.title, app.original_title) if t
+        ]
+        if titles_a and titles_b:
+            for ta in titles_a:
+                if fuzzy_score(ta, titles_b) >= 0.80:
+                    return True
+
+        return any(len(n) >= 4 for n in shared_names)
+
+    async def _resolve_character_candidates(
+        self,
+        session: aiohttp.ClientSession,
+        ordered_candidates: list[_Candidate],
+        *,
+        keyword: str,
+    ) -> tuple[Optional[LookupResult], Optional[_Candidate]]:
+        """解析角色候选：按智能去噪规则收集 1..character_max_results 位去重后的 Galgame 角色。"""
+        max_results = self.settings.character_max_results
+        deduped_cands: list[_Candidate] = []
+        seen_ids: set[tuple[str, str]] = set()
+        for cand in ordered_candidates:
+            if cand.dimension != SCOPE_CHARACTER:
+                continue
+            cid = self._candidate_identity(cand)
+            if cid in seen_ids:
+                continue
+            seen_ids.add(cid)
+            deduped_cands.append(cand)
+
+        if not deduped_cands:
+            return None, None
+
+        # 1. 先顺序找到第一位合法的 Galgame 角色作为锚点（跳过非游戏角色或被拦截的幻觉候选）
+        primary_cand: Optional[_Candidate] = None
+        primary_profile: Optional[CharacterProfile] = None
+        primary_idx = -1
+        for idx, cand in enumerate(deduped_cands[:10]):
+            res = await self._resolve_character_candidate(session, cand, keyword=keyword)
+            if res is not None and res.character is not None:
+                primary_cand = cand
+                primary_profile = res.character
+                primary_idx = idx
+                break
+
+        if primary_cand is None or primary_profile is None:
+            return None, None
+
+        profiles: list[CharacterProfile] = [primary_profile]
+
+        # 2. 若允许返回多位角色，筛选通过智能相关度与热度门限的次优候选并受控并发解析、跨源去重
+        if max_results > 1:
+            extra_pool = [
+                cand
+                for cand in deduped_cands[primary_idx + 1 :]
+                if self._should_include_extra_character(primary_cand, cand)
+            ][: min(max_results * 2 + 2, 12)]
+
+            if extra_pool:
+                sem = asyncio.Semaphore(3)
+
+                async def _load_extra(c: _Candidate) -> Optional[CharacterProfile]:
+                    async with sem:
+                        try:
+                            res = await self._resolve_character_candidate(
+                                session, c, keyword=keyword
+                            )
+                        except SourceError:
+                            return None
+                        return res.character if res is not None else None
+
+                resolved_extras = await asyncio.gather(
+                    *(_load_extra(c) for c in extra_pool)
+                )
+                for prof in resolved_extras:
+                    if prof is None:
+                        continue
+                    if any(self._is_same_character_profile(existing, prof) for existing in profiles):
+                        continue
+                    profiles.append(prof)
+                    if len(profiles) >= max_results:
+                        break
+
+        result = LookupResult(
+            match_type=MATCH_CHARACTER_PROFILE,
+            matched_label=profiles[0].name,
+            character=profiles[0],
+            characters=tuple(profiles),
+        )
+        return result, primary_cand
 
     @staticmethod
     def _needs_alias_expansion(
@@ -456,7 +626,7 @@ class GalgameAggregator:
         for alias in clean_aliases:
             try:
                 if scope == SCOPE_CHARACTER:
-                    hits = await self.vndb.search_characters(session, alias, limit=8)
+                    hits = await self.vndb.search_characters(session, alias, limit=12)
                     for hit in hits:
                         if not hit.vns:
                             continue
@@ -1038,7 +1208,7 @@ class GalgameAggregator:
         if want_work:
             sub_tasks.append(("work", self.vndb.search_vns(session, keyword, limit=8)))
         if want_char:
-            sub_tasks.append(("char", self.vndb.search_characters(session, keyword, limit=6)))
+            sub_tasks.append(("char", self.vndb.search_characters(session, keyword, limit=30)))
         if want_studio:
             sub_tasks.append(("studio", self.vndb.search_producers(session, keyword, limit=6)))
 
@@ -1135,21 +1305,24 @@ class GalgameAggregator:
             if not dim_items:
                 continue
             prio_map = studio_source_priority if dim == SCOPE_STUDIO else source_priority
-            dim_items.sort(
-                key=lambda c: (
-                    round(
-                        c.score
-                        + prio_map.get(c.source, 0) * 0.025
-                        + (0.04 if c.work_verified else 0.0)
-                        - (0.03 if (c.via_llm and not c.work_verified) else 0.0),
-                        4,
-                    ),
-                    1 if c.work_verified else 0,
-                    c.score,
-                    c.popularity,
-                ),
-                reverse=True,
-            )
+
+            def _dim_sort_key(c: _Candidate) -> tuple[float, int, float, float]:
+                pop_bonus = 0.0
+                if dim == SCOPE_CHARACTER and c.score >= 0.78 and c.popularity > 0:
+                    # 统一量纲：Bangumi 收藏数通常约为 VNDB 评分人数的 1/5
+                    eff_pop = c.popularity * 5.0 if c.source == "bangumi" else c.popularity
+                    pop_bonus = min(math.log10(eff_pop + 1.0) * 0.036, 0.15)
+                composite = round(
+                    c.score
+                    + prio_map.get(c.source, 0) * 0.025
+                    + pop_bonus
+                    + (0.04 if c.work_verified else 0.0)
+                    - (0.03 if (c.via_llm and not c.work_verified) else 0.0),
+                    4,
+                )
+                return (composite, 1 if c.work_verified else 0, c.score, c.popularity)
+
+            dim_items.sort(key=_dim_sort_key, reverse=True)
             best_by_dim[dim] = dim_items
 
         if not best_by_dim:

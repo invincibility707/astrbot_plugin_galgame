@@ -234,7 +234,7 @@ class VndbClient:
                 "filters": ["search", "=", trimmed],
                 "fields": _CHAR_FIELDS,
                 "sort": "searchrank",
-                "results": min(max(limit, 1), 20),
+                "results": min(max(limit, 1), 40),
             },
         )
         # 日系角色名在 VNDB 原名中常含姓氏与名字之间的空格（如「朝武 芳乃」「桜小路 ルナ」）及日文汉字（如「常陸 茉子」）

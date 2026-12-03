@@ -123,7 +123,7 @@ class JimiGalgamePlugin(Star):
             f"{PLUGIN_NAME}\n"
             "/gal  查看本插件指令说明\n"
             "/gal作品 <作品名>  模糊查询 Galgame 作品详情、宣传图及主要角色立绘（聊天记录）\n"
-            "/gal角色 <角色名>  模糊查询 Galgame 角色介绍、关联作品及立绘（单条图文）\n"
+            "/gal角色 <角色名>  模糊查询 Galgame 角色介绍、关联作品及立绘（单角色直接图文，多角色合并聊天记录）\n"
             "/gal会社 <会社名>  模糊查询制作会社介绍及相关作品封面（聊天记录，别名 /gal社团）\n"
             "也兼容空格写法：/gal 作品 <名称>、/gal 角色 <名称>、/gal 会社 <名称>\n"
             "示例：/gal作品 千恋万花、/gal角色 古河渚、/gal会社 柚子社"
@@ -229,10 +229,16 @@ class JimiGalgamePlugin(Star):
             if self.settings.enable_llm_translate:
                 result = await self._translate_result_if_needed(event, result)
 
-            if result.match_type == MATCH_CHARACTER_PROFILE and result.character is not None:
-                async for reply in self._send_character_profile(event, result.character):
-                    yield reply
-                return
+            if result.match_type == MATCH_CHARACTER_PROFILE:
+                profiles = result.characters or (
+                    (result.character,) if result.character is not None else ()
+                )
+                if profiles:
+                    async for reply in self._send_character_profiles(
+                        event, profiles, keyword=cleaned
+                    ):
+                        yield reply
+                    return
 
             if result.match_type == MATCH_STUDIO_LIST and result.studio is not None:
                 async for reply in self._send_studio_list(event, result.studio):
@@ -416,14 +422,22 @@ class JimiGalgamePlugin(Star):
                 if char.description and needs_chinese_translation(char.description):
                     to_translate[f"c{idx}"] = truncate_text(char.description, 700)
 
-        if result.character is not None:
-            context_title = result.character.name
-            if result.character.description and needs_chinese_translation(
-                result.character.description
-            ):
-                to_translate["char_desc"] = truncate_text(
-                    result.character.description, 900
-                )
+        char_profiles = result.characters or (
+            (result.character,) if result.character is not None else ()
+        )
+        if char_profiles:
+            context_title = " / ".join(p.name for p in char_profiles[:3] if p.name)
+            if len(char_profiles) == 1:
+                if char_profiles[0].description and needs_chinese_translation(
+                    char_profiles[0].description
+                ):
+                    to_translate["char_desc"] = truncate_text(
+                        char_profiles[0].description, 900
+                    )
+            else:
+                for idx, prof in enumerate(char_profiles):
+                    if prof.description and needs_chinese_translation(prof.description):
+                        to_translate[f"p{idx}"] = truncate_text(prof.description, 800)
 
         if result.studio is not None and result.match_type == MATCH_STUDIO_LIST:
             context_title = result.studio.name
@@ -480,15 +494,35 @@ class JimiGalgamePlugin(Star):
             new_work = replace(new_work, summary=new_summary, characters=new_chars)
 
         new_character = result.character
-        if new_character is not None and "char_desc" in translated:
-            new_character = replace(new_character, description=translated["char_desc"])
+        new_characters = result.characters
+        if char_profiles:
+            if len(char_profiles) == 1:
+                updated_first = (
+                    replace(char_profiles[0], description=translated["char_desc"])
+                    if "char_desc" in translated
+                    else char_profiles[0]
+                )
+                new_character = updated_first
+                if result.characters:
+                    new_characters = (updated_first,)
+            else:
+                updated_profiles = tuple(
+                    replace(prof, description=translated.get(f"p{idx}") or prof.description)
+                    for idx, prof in enumerate(char_profiles)
+                )
+                new_characters = updated_profiles
+                new_character = updated_profiles[0]
 
         new_studio = result.studio
         if new_studio is not None and "studio_desc" in translated:
             new_studio = replace(new_studio, description=translated["studio_desc"])
 
         return replace(
-            result, work=new_work, character=new_character, studio=new_studio
+            result,
+            work=new_work,
+            character=new_character,
+            characters=new_characters,
+            studio=new_studio,
         )
 
     def _format_work_header(self, result: LookupResult) -> str:
@@ -608,7 +642,7 @@ class JimiGalgamePlugin(Star):
     async def _send_character_profile(
         self, event: AstrMessageEvent, profile: CharacterProfile
     ):
-        """/gal角色：直接以单条图文消息返回角色介绍、关联作品及立绘。"""
+        """/gal角色 单角色命中：直接以单条图文消息返回角色介绍、关联作品及立绘。"""
         nsfw_filtered = bool(
             self.settings.include_character_images
             and self.settings.filter_nsfw_images
@@ -629,6 +663,102 @@ class JimiGalgamePlugin(Star):
         chain: list[Any] = [Plain(text)]
         if img_bytes is not None:
             chain.append(Image.fromBytes(img_bytes))
+        yield event.chain_result(chain)
+
+    async def _send_character_profiles(
+        self,
+        event: AstrMessageEvent,
+        profiles: tuple[CharacterProfile, ...],
+        *,
+        keyword: str = "",
+    ):
+        """/gal角色：单角色直接发单条图文；多角色合并为一条 QQ 聊天记录（或优雅降级）。"""
+        if len(profiles) == 1:
+            async for reply in self._send_character_profile(event, profiles[0]):
+                yield reply
+            return
+
+        # 并发下载各位角色的立绘并遵守 NSFW 过滤开关
+        plan: list[tuple[CharacterProfile, str, bool]] = []
+        for prof in profiles:
+            nsfw_filtered = bool(
+                self.settings.include_character_images
+                and self.settings.filter_nsfw_images
+                and prof.is_nsfw_image
+                and prof.image_url
+            )
+            img_url = (
+                prof.image_url
+                if self.settings.include_character_images and not nsfw_filtered
+                else ""
+            )
+            plan.append((prof, img_url, nsfw_filtered))
+
+        sem = asyncio.Semaphore(4)
+
+        async def _guarded_download(url: str) -> Optional[bytes]:
+            if not url:
+                return None
+            async with sem:
+                return await self.aggregator.download_image(url)
+
+        downloaded = await asyncio.gather(*(_guarded_download(url) for _, url, _ in plan))
+        items = [
+            (prof, img_bytes, nsfw_filtered)
+            for (prof, _, nsfw_filtered), img_bytes in zip(plan, downloaded)
+        ]
+
+        use_forward = (
+            self.settings.qq_forward and event.get_platform_name() == "aiocqhttp"
+        )
+        self_id = str(event.get_self_id() or "10000")
+
+        if use_forward:
+            title_kw = f"与「{keyword}」相关的 " if keyword else ""
+            header_lines = [
+                f"【角色检索】共匹配到 {len(items)} 位{title_kw}Galgame 角色（按匹配度与热度排序）"
+            ]
+            for idx, (prof, _, _) in enumerate(items, start=1):
+                top_work = f" — 《{prof.appearances[0].title}》" if prof.appearances else ""
+                header_lines.append(f"{idx}. {prof.name}{top_work}")
+            nodes: list[Node] = [
+                Node(uin=self_id, name=PLUGIN_NAME, content=[Plain("\n".join(header_lines))])
+            ]
+
+            for prof, img_bytes, nsfw_filtered in items:
+                text = self._format_character_profile_text(
+                    prof, nsfw_filtered=nsfw_filtered
+                )
+                content: list[Any] = [Plain(text)]
+                if img_bytes is not None:
+                    content.append(Image.fromBytes(img_bytes))
+                sender_name = (
+                    prof.name[:24]
+                    if self.settings.use_character_name_as_sender
+                    else PLUGIN_NAME
+                )
+                nodes.append(Node(uin=self_id, name=sender_name, content=content))
+
+            try:
+                await event.send(MessageChain([Nodes(nodes)]))
+                return
+            except Exception as exc:
+                logger.warning(
+                    f"{PLUGIN_NAME} QQ 合并转发发送失败（多角色），将降级为普通消息：{exc}"
+                )
+
+        # 降级方案：返回第 1 位最匹配角色的完整图文卡片，末尾附其余匹配角色的简要清单
+        first_prof, first_img, first_nsfw = items[0]
+        first_text = self._format_character_profile_text(
+            first_prof, nsfw_filtered=first_nsfw
+        )
+        extra_lines = ["", "【其他匹配角色】"]
+        for prof, _, _ in items[1:]:
+            work_part = f"（《{prof.appearances[0].title}》）" if prof.appearances else ""
+            extra_lines.append(f"· {prof.name}{work_part}")
+        chain: list[Any] = [Plain(first_text + "\n" + "\n".join(extra_lines))]
+        if first_img is not None:
+            chain.append(Image.fromBytes(first_img))
         yield event.chain_result(chain)
 
     async def _download_work_images(

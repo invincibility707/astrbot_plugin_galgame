@@ -81,6 +81,12 @@
         "default": 10,
         "hint": "单次 /gal会社 查询最多附带的作品消息条数（一个作品一条消息）。可设为 1–20。"
       },
+      "character_max_results": {
+        "description": "/gal角色 最多展示匹配角色数",
+        "type": "int",
+        "default": 5,
+        "hint": "单次 /gal角色 命中多位高相关 Galgame 角色时，合并到聊天记录中最多展示的角色数。可设为 1–10，设为 1 则始终仅返回最匹配的 1 位。"
+      },
       "character_max_works": {
         "description": "/gal角色 最多展示关联作品数",
         "type": "int",
@@ -121,7 +127,7 @@
         "description": "使用 QQ 合并转发聊天记录",
         "type": "bool",
         "default": true,
-        "hint": "适用于 /gal作品 与 /gal会社（OneBot v11 / aiocqhttp）。关闭或在其他平台时自动降级为普通图文回复；/gal角色 始终直接返回单条图文消息。"
+        "hint": "适用于 /gal作品、/gal会社，以及 /gal角色 匹配到多位角色时（OneBot v11 / aiocqhttp）。关闭或在其他平台时自动降级为普通图文回复；/gal角色 仅匹配 1 位时仍直接返回单条图文消息。"
       },
       "include_cover_image": {
         "description": "附上作品宣传图/封面",
@@ -157,7 +163,7 @@
         "description": "角色消息以角色名作为发送者昵称",
         "type": "bool",
         "default": true,
-        "hint": "开启后，/gal作品 聊天记录中每个角色介绍节点的发送者名称显示为该角色名。"
+        "hint": "开启后，/gal作品 及 /gal角色 多角色聊天记录中每个角色介绍节点的发送者名称显示为该角色名。"
       }
     }
   },

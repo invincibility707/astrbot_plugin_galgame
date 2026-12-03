@@ -52,6 +52,7 @@ class Settings:
     # 查询与匹配
     studio_work_sort: str = "top_rated"
     studio_max_works: int = 10
+    character_max_results: int = 5
     character_max_works: int = 5
     main_characters_only: bool = True
     max_characters: int = 8
@@ -117,6 +118,9 @@ class Settings:
             studio_work_sort=studio_work_sort,
             studio_max_works=_integer(
                 search, "studio_max_works", defaults.studio_max_works, 1, 20
+            ),
+            character_max_results=_integer(
+                search, "character_max_results", defaults.character_max_results, 1, 10
             ),
             character_max_works=_integer(
                 search, "character_max_works", defaults.character_max_works, 1, 15

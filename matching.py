@@ -88,6 +88,10 @@ def _pair_score(nq: str, nc: str) -> float:
     if nc.startswith(nq) or nq.startswith(nc):
         return 0.86 + 0.12 * len_ratio
 
+    # 日系角色名常以名字结尾（如「在原七海」「小木曾雪菜」「有坂真白」），后缀命中与前缀同等权重
+    if len(shorter) >= 2 and (nc.endswith(nq) or nq.endswith(nc)):
+        return 0.86 + 0.12 * len_ratio
+
     if nq in nc or nc in nq:
         # 避免极短单字误判为高分命中
         if len(shorter) == 1 and len(longer) >= 4:

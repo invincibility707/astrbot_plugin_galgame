@@ -115,5 +115,6 @@ class LookupResult:
     matched_label: str = ""
     work: Optional[GalgameWork] = None
     character: Optional[CharacterProfile] = None
+    characters: Tuple[CharacterProfile, ...] = field(default_factory=tuple)
     studio: Optional[StudioInfo] = None
     other_studio_works: Tuple[RelatedWork, ...] = field(default_factory=tuple)
