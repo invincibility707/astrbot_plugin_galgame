@@ -9,8 +9,7 @@ SCOPE_CHARACTER = "character"
 SCOPE_STUDIO = "studio"
 
 MATCH_WORK = "work"
-MATCH_CHARACTER = "character"
-MATCH_STUDIO = "studio"
+MATCH_CHARACTER_PROFILE = "character_profile"
 MATCH_STUDIO_LIST = "studio_list"
 
 
@@ -36,6 +35,33 @@ class GalgameCharacter:
     is_nsfw_image: bool = False
     spoiler_level: int = 0
     source: str = ""
+
+
+@dataclass(frozen=True)
+class CharacterAppearance:
+    title: str
+    original_title: str = ""
+    release_date: str = ""
+    role: str = ""
+    rating: Optional[float] = None
+    vote_count: int = 0
+    source_url: str = ""
+
+
+@dataclass(frozen=True)
+class CharacterProfile:
+    name: str
+    original_name: str = ""
+    cv: str = ""
+    gender: str = ""
+    birthday: str = ""
+    height: str = ""
+    description: str = ""
+    image_url: str = ""
+    is_nsfw_image: bool = False
+    appearances: Tuple[CharacterAppearance, ...] = ()
+    sources: Tuple[str, ...] = ()
+    source_urls: Tuple[Tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -78,6 +104,8 @@ class StudioInfo:
     description: str = ""
     source_url: str = ""
     source: str = ""
+    sources: Tuple[str, ...] = ()
+    source_urls: Tuple[Tuple[str, str], ...] = ()
     works: Tuple[RelatedWork, ...] = ()
 
 
@@ -86,5 +114,6 @@ class LookupResult:
     match_type: str
     matched_label: str = ""
     work: Optional[GalgameWork] = None
+    character: Optional[CharacterProfile] = None
     studio: Optional[StudioInfo] = None
     other_studio_works: Tuple[RelatedWork, ...] = field(default_factory=tuple)

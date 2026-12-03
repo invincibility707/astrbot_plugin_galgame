@@ -1,8 +1,8 @@
 name: astrbot_plugin_galgame
 display_name: 基米 Galgame 助手
-short_desc: 按作品名、制作社团或角色模糊查询 Galgame，以聊天记录形式返回作品简介、宣传图与主要角色立绘。
-desc: 支持通过 Galgame 作品名称、制作社团或作品内角色进行模糊查询，聚合月幕 Galgame、Bangumi 与 VNDB 多源数据，以 QQ 合并转发聊天记录形式返回作品信息、剧情简介、宣传图及主要角色介绍与立绘。
-version: v1.0.1
+short_desc: 提供 /gal作品、/gal角色、/gal会社 模糊查询，支持作品简介与立绘聊天记录、角色单条图文卡片及会社作品列表。
+desc: 支持通过 /gal作品、/gal角色、/gal会社（别名 /gal社团）分别模糊查询 Galgame 作品详情与主要角色立绘、角色介绍与关联作品、以及制作会社介绍与相关作品封面，聚合月幕 Galgame、Bangumi 与 VNDB 多源数据。
+version: v2.0.0
 author: 基米
 repo: https://github.com/invincibility707/astrbot_plugin_galgame
 category: game

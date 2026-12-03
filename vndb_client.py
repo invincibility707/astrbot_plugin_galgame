@@ -7,7 +7,15 @@ from typing import Any, Optional
 
 import aiohttp
 
-from .models import GalgameCharacter, GalgameWork, RelatedWork, SourceError, StudioInfo
+from .models import (
+    CharacterAppearance,
+    CharacterProfile,
+    GalgameCharacter,
+    GalgameWork,
+    RelatedWork,
+    SourceError,
+    StudioInfo,
+)
 from .settings import Settings
 from .text_utils import clean_vndb_markup, to_japanese_kanji_hint
 
@@ -24,7 +32,7 @@ _VN_FIELDS = (
 )
 _VN_DETAIL_FIELDS = f"{_VN_FIELDS},va{{character{{id}},staff{{name,original}}}}"
 _CHAR_FIELDS = (
-    "id,name,original,aliases,description,"
+    "id,name,original,aliases,description,sex,birthday,height,"
     "image{url,sexual,violence},vns{id,title,alttitle,titles{lang,title,official,main},"
     "released,rating,votecount,role,spoiler}"
 )
@@ -60,6 +68,12 @@ class VndbCharacterHit:
     name: str
     original_name: str
     aliases: tuple[str, ...]
+    description: str
+    sex: str
+    birthday: str
+    height: str
+    image_url: str
+    is_nsfw_image: bool
     vns: tuple[dict[str, Any], ...]
 
 
@@ -248,6 +262,7 @@ class VndbClient:
                 if rows:
                     break
         hits: list[VndbCharacterHit] = []
+        sex_map = {"f": "女", "m": "男", "b": "双性"}
         for row in rows:
             cid = row.get("id")
             if not cid:
@@ -264,16 +279,144 @@ class VndbClient:
                 if isinstance(vns_raw, list)
                 else ()
             )
+            raw_sex = row.get("sex")
+            sex_code = (
+                str(raw_sex[0]).lower()
+                if isinstance(raw_sex, list) and raw_sex and raw_sex[0]
+                else ""
+            )
+            raw_bday = row.get("birthday")
+            birthday = ""
+            if (
+                isinstance(raw_bday, list)
+                and len(raw_bday) == 2
+                and all(isinstance(n, int) for n in raw_bday)
+            ):
+                birthday = f"{raw_bday[0]}月{raw_bday[1]}日"
+            raw_height = row.get("height")
+            height = f"{raw_height}cm" if isinstance(raw_height, int) and raw_height > 0 else ""
+            img_obj = row.get("image") if isinstance(row.get("image"), dict) else {}
+
             hits.append(
                 VndbCharacterHit(
                     char_id=str(cid),
                     name=str(row.get("name") or "").strip(),
                     original_name=str(row.get("original") or "").strip(),
                     aliases=aliases,
+                    description=clean_vndb_markup(
+                        str(row.get("description") or ""),
+                        hide_spoilers=self._settings.hide_spoilers,
+                    ),
+                    sex=sex_map.get(sex_code, ""),
+                    birthday=birthday,
+                    height=height,
+                    image_url=str(img_obj.get("url") or "").strip(),
+                    is_nsfw_image=_is_nsfw_image(img_obj),
                     vns=vns,
                 )
             )
         return hits
+
+    async def get_character_profile(
+        self,
+        session: aiohttp.ClientSession,
+        hit: VndbCharacterHit,
+        *,
+        hide_spoilers: bool = True,
+        max_works: int = 5,
+    ) -> Optional[CharacterProfile]:
+        """根据 VNDB 角色命中项构造完整角色档案（含关联作品列表与 CV）。"""
+        vns = list(hit.vns)
+        if not vns:
+            return None
+
+        if hide_spoilers:
+            safe_vns = [v for v in vns if int(v.get("spoiler") or 0) == 0]
+            if not safe_vns:
+                safe_vns = [v for v in vns if int(v.get("spoiler") or 0) <= 1]
+            vns = safe_vns or vns
+
+        def _vn_sort_key(item: dict[str, Any]) -> tuple[int, int]:
+            role_key = str(item.get("role") or "")
+            _, _, rank = _VNDB_ROLE_INFO.get(role_key, ("角色", False, 4))
+            return (rank, -int(item.get("votecount") or 0))
+
+        vns.sort(key=_vn_sort_key)
+
+        # 从最主要关联作品中拉取配音 CV
+        cv = ""
+        top_vn_id = str(vns[0].get("id") or "")
+        if top_vn_id:
+            try:
+                va_rows = await self._post(
+                    session,
+                    "vn",
+                    {
+                        "filters": ["id", "=", top_vn_id],
+                        "fields": "va{character{id},staff{name,original}}",
+                        "results": 1,
+                    },
+                )
+                if va_rows:
+                    for va in va_rows[0].get("va") or []:
+                        if not isinstance(va, dict):
+                            continue
+                        ch = va.get("character") if isinstance(va.get("character"), dict) else {}
+                        st = va.get("staff") if isinstance(va.get("staff"), dict) else {}
+                        if str(ch.get("id") or "") == hit.char_id:
+                            cv = str(st.get("original") or st.get("name") or "").strip()
+                            if cv:
+                                break
+            except SourceError:
+                cv = ""
+
+        appearances: list[CharacterAppearance] = []
+        seen_ids: set[str] = set()
+        for vn in vns:
+            vid = str(vn.get("id") or "")
+            if not vid or vid in seen_ids:
+                continue
+            seen_ids.add(vid)
+            title, original, _ = _pick_titles(vn)
+            if not title:
+                continue
+            role_label, _, _ = _VNDB_ROLE_INFO.get(
+                str(vn.get("role") or ""), ("角色", False, 4)
+            )
+            appearances.append(
+                CharacterAppearance(
+                    title=title,
+                    original_title=original,
+                    release_date=str(vn.get("released") or "").strip(),
+                    role=role_label,
+                    rating=_scale_rating(vn.get("rating")),
+                    vote_count=int(vn.get("votecount") or 0),
+                    source_url=f"{VNDB_WEB_BASE}/{vid}",
+                )
+            )
+            if len(appearances) >= max_works:
+                break
+
+        if not appearances:
+            return None
+
+        display_name = hit.original_name or hit.name
+        other_name = hit.name if hit.original_name and hit.name != hit.original_name else ""
+        char_url = f"{VNDB_WEB_BASE}/{hit.char_id}"
+        return CharacterProfile(
+            name=display_name,
+            original_name=other_name,
+            cv=cv,
+            gender=hit.sex,
+            birthday=hit.birthday,
+            height=hit.height,
+            description=hit.description,
+            image_url=hit.image_url,
+            is_nsfw_image=hit.is_nsfw_image,
+            appearances=tuple(appearances),
+            sources=(VNDB_SOURCE_NAME,),
+            source_urls=((VNDB_SOURCE_NAME, char_url),),
+        )
 
     async def search_producers(
         self, session: aiohttp.ClientSession, keyword: str, limit: int = 8
@@ -333,7 +476,7 @@ class VndbClient:
                 "fields": _VN_FIELDS,
                 "sort": api_sort,
                 "reverse": True,
-                "results": max(limit, 12),
+                "results": min(max(limit + 6, 20), 40),
             },
         )
         hits = [self._to_vn_hit(row) for row in rows if row.get("id")]
@@ -579,11 +722,14 @@ class VndbClient:
             )
             for h in hits
         )
+        studio_url = f"{VNDB_WEB_BASE}/{producer.producer_id}"
         return StudioInfo(
             name=display_name,
             original_name=original,
             description=producer.description,
-            source_url=f"{VNDB_WEB_BASE}/{producer.producer_id}",
+            source_url=studio_url,
             source=VNDB_SOURCE_NAME,
+            sources=(VNDB_SOURCE_NAME,),
+            source_urls=((VNDB_SOURCE_NAME, studio_url),),
             works=related,
         )

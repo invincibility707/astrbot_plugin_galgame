@@ -16,12 +16,16 @@ from .aggregator import GalgameAggregator
 from .cache import TTLCache
 from .matching import parse_gal_command
 from .models import (
-    MATCH_CHARACTER,
-    MATCH_STUDIO,
+    MATCH_CHARACTER_PROFILE,
     MATCH_STUDIO_LIST,
+    SCOPE_CHARACTER,
+    SCOPE_STUDIO,
+    SCOPE_WORK,
+    CharacterProfile,
     GalgameCharacter,
     GalgameWork,
     LookupResult,
+    ParsedQuery,
     RelatedWork,
     SourceError,
     StudioInfo,
@@ -39,7 +43,7 @@ _TRANSLATE_TIMEOUT_SECONDS = 30.0
 
 
 def command_body(event: AstrMessageEvent) -> str:
-    """提取 /gal 后的完整查询文本，保留多词标题中的空格。"""
+    """提取指令后的完整查询文本，保留多词名称中的空格。"""
     parts = event.get_message_str().split(maxsplit=1)
     return parts[1].strip() if len(parts) == 2 else ""
 
@@ -75,7 +79,7 @@ def _extract_llm_text(resp: Any) -> str:
 
 
 class JimiGalgamePlugin(Star):
-    """基米 Galgame 助手：支持作品名、制作社团、角色模糊查询并以聊天记录返回。"""
+    """基米 Galgame 助手：支持 /gal作品、/gal角色、/gal会社 模糊查询。"""
 
     def __init__(self, context: Context, config: Optional[AstrBotConfig] = None):
         super().__init__(context)
@@ -91,21 +95,80 @@ class JimiGalgamePlugin(Star):
     def _usage_text() -> str:
         return (
             f"{PLUGIN_NAME}\n"
-            "用法：/gal <关键词>（支持作品名、制作社团、角色名模糊查询）\n"
-            "可选指定范围：/gal 作品 <名称>、/gal 角色 <名称>、/gal 社团 <名称>\n"
-            "示例：/gal 千恋万花、/gal 柚子社、/gal 古河渚"
+            "/gal  查看本插件指令说明\n"
+            "/gal作品 <作品名>  模糊查询 Galgame 作品详情、宣传图及主要角色立绘（聊天记录）\n"
+            "/gal角色 <角色名>  模糊查询 Galgame 角色介绍、关联作品及立绘（单条图文）\n"
+            "/gal会社 <会社名>  模糊查询制作会社介绍及相关作品封面（聊天记录，别名 /gal社团）\n"
+            "也兼容空格写法：/gal 作品 <名称>、/gal 角色 <名称>、/gal 会社 <名称>\n"
+            "示例：/gal作品 千恋万花、/gal角色 古河渚、/gal会社 柚子社"
         )
 
     @filter.command("gal", alias={"galgame"})
-    async def gal_query(self, event: AstrMessageEvent):
-        """按作品名、制作社团或角色名模糊查询 Galgame 资料。"""
+    async def gal_help(self, event: AstrMessageEvent):
+        """查看本插件相关指令说明；若附带 作品/角色/会社 子词则自动路由。"""
         body = command_body(event)
-        if not body or len(body) > 100:
+        if not body:
             yield event.plain_result(self._usage_text())
             return
 
         parsed = parse_gal_command(body)
-        if not parsed.keyword:
+        if parsed.scope in (SCOPE_WORK, SCOPE_CHARACTER, SCOPE_STUDIO) and parsed.keyword:
+            async for reply in self._execute_lookup(event, parsed.scope, parsed.keyword):
+                yield reply
+            return
+
+        yield event.plain_result(
+            f"请指定具体查询指令，例如：/gal作品 {body}\n\n{self._usage_text()}"
+        )
+
+    @filter.command("gal作品", alias={"gal游戏"})
+    async def gal_work(self, event: AstrMessageEvent):
+        """按作品名称模糊查询 Galgame 作品信息、宣传图及主要角色立绘。"""
+        keyword = command_body(event)
+        if not keyword or len(keyword) > 100:
+            yield event.plain_result("用法：/gal作品 <作品名称>，例如：/gal作品 千恋万花")
+            return
+        async for reply in self._execute_lookup(event, SCOPE_WORK, keyword):
+            yield reply
+
+    @filter.command("gal角色", alias={"gal人物"})
+    async def gal_character(self, event: AstrMessageEvent):
+        """按角色名称模糊查询 Galgame 角色介绍、关联作品及立绘。"""
+        keyword = command_body(event)
+        if not keyword or len(keyword) > 100:
+            yield event.plain_result("用法：/gal角色 <角色名称>，例如：/gal角色 古河渚")
+            return
+        async for reply in self._execute_lookup(event, SCOPE_CHARACTER, keyword):
+            yield reply
+
+    @filter.command("gal会社", alias={"gal社团"})
+    async def gal_studio(self, event: AstrMessageEvent):
+        """按制作会社/社团名称模糊查询会社介绍及相关作品封面。"""
+        keyword = command_body(event)
+        if not keyword or len(keyword) > 100:
+            yield event.plain_result("用法：/gal会社 <会社名称>，例如：/gal会社 柚子社")
+            return
+        async for reply in self._execute_lookup(event, SCOPE_STUDIO, keyword):
+            yield reply
+
+    @staticmethod
+    def _not_found_text(scope: str, keyword: str) -> str:
+        if scope == SCOPE_WORK:
+            return f"未找到与「{keyword}」匹配的 Galgame 作品，可以换用原名或常用译名再试。"
+        if scope == SCOPE_CHARACTER:
+            return (
+                f"未找到与「{keyword}」匹配的 Galgame 角色（仅检索关联 Galgame 作品的角色），"
+                "可以换用原名或常见译名再试。"
+            )
+        if scope == SCOPE_STUDIO:
+            return f"未找到与「{keyword}」匹配的 Galgame 制作会社，可以换用原名或英文名再试。"
+        return f"未找到与「{keyword}」匹配的 Galgame 资料。"
+
+    async def _execute_lookup(
+        self, event: AstrMessageEvent, scope: str, keyword: str
+    ):
+        cleaned = keyword.strip()
+        if not cleaned or len(cleaned) > 100:
             yield event.plain_result(self._usage_text())
             return
 
@@ -113,29 +176,32 @@ class JimiGalgamePlugin(Star):
             yield event.plain_result("Galgame 查询繁忙，请稍后再试。")
             return
 
+        parsed = ParsedQuery(scope=scope, keyword=cleaned)
         async with self._query_slots:
             try:
                 result = await self.aggregator.lookup(parsed)
             except SourceError as exc:
-                logger.warning(f"{PLUGIN_NAME}查询上游失败（{body}）：{exc}")
+                logger.warning(f"{PLUGIN_NAME}查询上游失败（{scope}:{cleaned}）：{exc}")
                 yield event.plain_result(
                     "暂时无法连接 Galgame 数据库，请稍后再试或检查插件数据源与代理配置。"
                 )
                 return
             except Exception as exc:
-                logger.exception(f"{PLUGIN_NAME}查询发生未预期异常（{body}）：{exc}")
+                logger.exception(f"{PLUGIN_NAME}查询发生未预期异常（{scope}:{cleaned}）：{exc}")
                 yield event.plain_result("Galgame 查询过程出现异常，请稍后再试。")
                 return
 
             if result is None:
-                yield event.plain_result(
-                    f"未找到与「{parsed.keyword}」匹配的 Galgame 作品、制作社团或角色，"
-                    "可以换用原名、常用译名或加上「作品 / 角色 / 社团」前缀再试。"
-                )
+                yield event.plain_result(self._not_found_text(scope, cleaned))
                 return
 
             if self.settings.enable_llm_translate:
                 result = await self._translate_result_if_needed(event, result)
+
+            if result.match_type == MATCH_CHARACTER_PROFILE and result.character is not None:
+                async for reply in self._send_character_profile(event, result.character):
+                    yield reply
+                return
 
             if result.match_type == MATCH_STUDIO_LIST and result.studio is not None:
                 async for reply in self._send_studio_list(event, result.studio):
@@ -143,7 +209,7 @@ class JimiGalgamePlugin(Star):
                 return
 
             if result.work is None:
-                yield event.plain_result(f"未找到「{parsed.keyword}」的完整作品资料。")
+                yield event.plain_result(self._not_found_text(scope, cleaned))
                 return
 
             async for reply in self._send_work_result(event, result):
@@ -173,7 +239,6 @@ class JimiGalgamePlugin(Star):
                     if text:
                         return text
             except TypeError:
-                # 兼容不接受 system_prompt 参数的 llm_generate 版本
                 try:
                     provider_id = await get_pid(umo=umo)
                     if provider_id:
@@ -229,7 +294,7 @@ class JimiGalgamePlugin(Star):
     async def _translate_result_if_needed(
         self, event: AstrMessageEvent, result: LookupResult
     ) -> LookupResult:
-        """将英文/日文简介与角色介绍合并为单次 JSON 请求翻译为简体中文。"""
+        """将英文/日文简介、角色介绍或会社介绍合并为单次 JSON 请求翻译为简体中文。"""
         to_translate: dict[str, str] = {}
         context_title = ""
 
@@ -241,6 +306,15 @@ class JimiGalgamePlugin(Star):
             for idx, char in enumerate(work.characters):
                 if char.description and needs_chinese_translation(char.description):
                     to_translate[f"c{idx}"] = truncate_text(char.description, 700)
+
+        if result.character is not None:
+            context_title = result.character.name
+            if result.character.description and needs_chinese_translation(
+                result.character.description
+            ):
+                to_translate["char_desc"] = truncate_text(
+                    result.character.description, 900
+                )
 
         if result.studio is not None and result.match_type == MATCH_STUDIO_LIST:
             context_title = result.studio.name
@@ -266,7 +340,7 @@ class JimiGalgamePlugin(Star):
                 "不要添加任何额外解释或剧透；只输出合法的 JSON 对象。"
             )
             user_prompt = (
-                f"当前作品/社团参考名：{context_title}\n"
+                f"当前参考对象：{context_title}\n"
                 f"请翻译以下 JSON 字段值：\n{payload_str}"
             )
             raw_reply = await self._call_astrbot_llm(event, system_prompt, user_prompt)
@@ -296,11 +370,17 @@ class JimiGalgamePlugin(Star):
             )
             new_work = replace(new_work, summary=new_summary, characters=new_chars)
 
+        new_character = result.character
+        if new_character is not None and "char_desc" in translated:
+            new_character = replace(new_character, description=translated["char_desc"])
+
         new_studio = result.studio
         if new_studio is not None and "studio_desc" in translated:
             new_studio = replace(new_studio, description=translated["studio_desc"])
 
-        return replace(result, work=new_work, studio=new_studio)
+        return replace(
+            result, work=new_work, character=new_character, studio=new_studio
+        )
 
     def _format_work_header(self, result: LookupResult) -> str:
         assert result.work is not None
@@ -322,7 +402,7 @@ class JimiGalgamePlugin(Star):
                 != normalize_for_match(work.developer)
             ):
                 dev_line = f"{work.developer}（{work.developer_original}）"
-            lines.append(f"制作社团：{dev_line}")
+            lines.append(f"制作会社：{dev_line}")
 
         if work.release_date:
             lines.append(f"发售日期：{work.release_date}")
@@ -333,23 +413,6 @@ class JimiGalgamePlugin(Star):
 
         if work.tags:
             lines.append(f"标签：{' / '.join(work.tags)}")
-
-        if result.match_type == MATCH_CHARACTER and result.matched_label:
-            lines.append(f"命中方式：通过角色「{result.matched_label}」定位")
-        elif result.match_type == MATCH_STUDIO and result.matched_label:
-            mode_label = (
-                "最新发售作品"
-                if self.settings.studio_query_mode == "latest"
-                else "高人气代表作"
-            )
-            lines.append(f"命中方式：通过制作社团「{result.matched_label}」匹配{mode_label}")
-
-        if result.other_studio_works:
-            other_names = []
-            for item in result.other_studio_works[:6]:
-                year = item.release_date[:4] if len(item.release_date) >= 4 else ""
-                other_names.append(f"{item.title}({year})" if year else item.title)
-            lines.append(f"同社团其他代表作：{'、'.join(other_names)}")
 
         lines.append("")
         summary = truncate_text(work.summary, self.settings.max_summary_length)
@@ -381,17 +444,83 @@ class JimiGalgamePlugin(Star):
             lines.append(f"配音：{char.cv}")
 
         bio = truncate_text(char.description, self.settings.max_character_bio_length)
-        if bio:
-            lines.append("")
-            lines.append(bio)
-        else:
-            lines.append("")
-            lines.append("暂无角色介绍。")
+        lines.append("")
+        lines.append(bio or "暂无角色介绍。")
 
         if nsfw_filtered:
             lines.append("（角色立绘已按安全设置过滤）")
 
         return "\n".join(lines)
+
+    def _format_character_profile_text(
+        self, profile: CharacterProfile, *, nsfw_filtered: bool = False
+    ) -> str:
+        lines: list[str] = [f"【角色】{profile.name}"]
+        if (
+            profile.original_name
+            and normalize_for_match(profile.original_name)
+            != normalize_for_match(profile.name)
+        ):
+            lines.append(f"原名：{profile.original_name}")
+        if profile.cv:
+            lines.append(f"配音：{profile.cv}")
+
+        attrs = [item for item in (profile.gender, profile.birthday, profile.height) if item]
+        if attrs:
+            lines.append(f"基础属性：{' / '.join(attrs)}")
+
+        if profile.appearances:
+            lines.append("")
+            lines.append("【关联作品】")
+            for app in profile.appearances[: self.settings.character_max_works]:
+                year = app.release_date[:4] if len(app.release_date) >= 4 else ""
+                meta = [p for p in (year, app.role) if p]
+                suffix = f"（{' · '.join(meta)}）" if meta else ""
+                lines.append(f"· 《{app.title}》{suffix}")
+
+        bio = truncate_text(profile.description, self.settings.max_character_bio_length)
+        lines.append("")
+        lines.append("【角色介绍】")
+        lines.append(bio or "暂无角色介绍。")
+
+        if nsfw_filtered:
+            lines.append("（角色立绘已按安全设置过滤）")
+
+        if self.settings.include_source_link and profile.source_urls:
+            link_parts = [f"{name} {url}" for name, url in profile.source_urls]
+            lines.append("")
+            lines.append("数据来源：" + " | ".join(link_parts))
+        elif profile.sources:
+            lines.append("")
+            lines.append("数据来源：" + " / ".join(profile.sources))
+
+        return "\n".join(lines)
+
+    async def _send_character_profile(
+        self, event: AstrMessageEvent, profile: CharacterProfile
+    ):
+        """/gal角色：直接以单条图文消息返回角色介绍、关联作品及立绘。"""
+        nsfw_filtered = bool(
+            self.settings.include_character_images
+            and self.settings.filter_nsfw_images
+            and profile.is_nsfw_image
+            and profile.image_url
+        )
+        img_bytes: Optional[bytes] = None
+        if (
+            self.settings.include_character_images
+            and not nsfw_filtered
+            and profile.image_url
+        ):
+            img_bytes = await self.aggregator.download_image(profile.image_url)
+
+        text = self._format_character_profile_text(
+            profile, nsfw_filtered=nsfw_filtered
+        )
+        chain: list[Any] = [Plain(text)]
+        if img_bytes is not None:
+            chain.append(Image.fromBytes(img_bytes))
+        yield event.chain_result(chain)
 
     async def _download_work_images(
         self, work: GalgameWork
@@ -518,22 +647,43 @@ class JimiGalgamePlugin(Star):
         yield event.chain_result(chain)
 
     async def _send_studio_list(self, event: AstrMessageEvent, studio: StudioInfo):
-        lines: list[str] = [f"【制作社团】{studio.name}"]
+        """/gal会社：聊天记录第 1 条为会社介绍，后续一个相关作品一条消息（不含简介，附封面）。"""
+        works = list(studio.works[: self.settings.studio_max_works])
+        sort_label = (
+            "按发售日期排序"
+            if self.settings.studio_work_sort == "latest"
+            else "按评分/热度排序"
+        )
+
+        lines: list[str] = [f"【制作会社】{studio.name}"]
         if (
             studio.original_name
             and normalize_for_match(studio.original_name)
             != normalize_for_match(studio.name)
         ):
             lines.append(f"原名：{studio.original_name}")
-        if studio.description:
+        if works:
+            lines.append(f"相关作品：展示 {len(works)} 部（{sort_label}）")
+
+        lines.append("")
+        lines.append("【会社介绍】")
+        desc = truncate_text(studio.description, self.settings.max_summary_length)
+        lines.append(desc or "暂无会社介绍。")
+
+        if self.settings.include_source_link:
+            if studio.source_urls:
+                link_parts = [f"{name} {url}" for name, url in studio.source_urls]
+                lines.append("")
+                lines.append("数据来源：" + " | ".join(link_parts))
+            elif studio.source_url:
+                lines.append("")
+                lines.append(f"数据来源：{studio.source} {studio.source_url}")
+        elif studio.sources:
             lines.append("")
-            lines.append(truncate_text(studio.description, self.settings.max_summary_length))
-        if self.settings.include_source_link and studio.source_url:
-            lines.append("")
-            lines.append(f"数据来源：{studio.source} {studio.source_url}")
+            lines.append("数据来源：" + " / ".join(studio.sources))
+
         header_text = "\n".join(lines)
 
-        works = list(studio.works[:8])
         sem = asyncio.Semaphore(4)
 
         async def _dl(item: RelatedWork) -> tuple[RelatedWork, Optional[bytes], bool]:
@@ -567,29 +717,31 @@ class JimiGalgamePlugin(Star):
                     w_lines.append(f"原名：{item.original_title}")
                 meta = []
                 if item.release_date:
-                    meta.append(f"发售：{item.release_date}")
+                    meta.append(f"发售日期：{item.release_date}")
                 if item.rating is not None:
-                    meta.append(f"评分：{item.rating:.1f}/10")
+                    meta.append(f"评分：{item.rating:.1f} / 10")
                 if meta:
                     w_lines.append(" | ".join(meta))
                 if self.settings.include_source_link and item.source_url:
                     w_lines.append(item.source_url)
                 if filtered:
-                    w_lines.append("（封面图已按安全设置过滤）")
+                    w_lines.append("（作品封面已按安全设置过滤）")
                 content: list[Any] = [Plain("\n".join(w_lines))]
                 if img_bytes is not None:
                     content.append(Image.fromBytes(img_bytes))
-                nodes.append(Node(uin=self_id, name=studio.name[:24], content=content))
+                nodes.append(
+                    Node(uin=self_id, name=studio.name[:24] or PLUGIN_NAME, content=content)
+                )
 
             try:
                 await event.send(MessageChain([Nodes(nodes)]))
                 return
             except Exception as exc:
-                logger.warning(f"{PLUGIN_NAME}社团列表 QQ 合并转发失败，将降级发送：{exc}")
+                logger.warning(f"{PLUGIN_NAME}会社作品列表 QQ 合并转发失败，将降级发送：{exc}")
 
         fallback_lines = [header_text]
         if works:
-            fallback_lines.append("\n【代表作品】")
+            fallback_lines.append("\n【相关作品】")
             for idx, item in enumerate(works, start=1):
                 year = item.release_date[:4] if len(item.release_date) >= 4 else ""
                 rating = f" · {item.rating:.1f}分" if item.rating is not None else ""

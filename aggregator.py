@@ -8,31 +8,36 @@ from typing import Any, Optional
 import aiohttp
 
 from .bangumi_client import (
+    BGM_SOURCE_NAME,
+    BGM_WEB_BASE,
     BangumiClient,
     BgmCharacterHit,
     BgmPersonHit,
     BgmSubjectHit,
+    _extract_image,
     _extract_infobox_values,
 )
 from .cache import ImageCache, TTLCache
 from .matching import fuzzy_score
 from .models import (
-    MATCH_CHARACTER,
-    MATCH_STUDIO,
+    MATCH_CHARACTER_PROFILE,
     MATCH_STUDIO_LIST,
     MATCH_WORK,
     SCOPE_AUTO,
     SCOPE_CHARACTER,
     SCOPE_STUDIO,
     SCOPE_WORK,
+    CharacterProfile,
     GalgameCharacter,
     GalgameWork,
     LookupResult,
     ParsedQuery,
     SourceError,
+    StudioInfo,
 )
 from .settings import Settings
 from .text_utils import (
+    clean_plain_text,
     has_chinese_chars,
     needs_chinese_translation,
     normalize_for_match,
@@ -261,7 +266,9 @@ class GalgameAggregator:
         return "|".join(
             (
                 self.settings.source_strategy,
-                self.settings.studio_query_mode,
+                self.settings.studio_work_sort,
+                str(self.settings.studio_max_works),
+                str(self.settings.character_max_works),
                 "1" if self.settings.main_characters_only else "0",
                 str(self.settings.max_characters),
                 "1" if self.settings.hide_spoilers else "0",
@@ -898,13 +905,64 @@ class GalgameAggregator:
 
         return work
 
+    @staticmethod
+    def _merge_bgm_detail_into_profile(
+        profile: CharacterProfile, bgm_detail: dict[str, Any], bgm_cid: int
+    ) -> CharacterProfile:
+        """将 Bangumi 角色的中文名称、中文介绍与属性融入 VNDB 角色档案，保留 VNDB 的关联作品与安全标记。"""
+        infobox = bgm_detail.get("infobox")
+        cn_names = _extract_infobox_values(infobox, ("简体中文名",))
+        bgm_name = cn_names[0] if cn_names else str(bgm_detail.get("name") or "").strip()
+        bgm_summary = clean_plain_text(str(bgm_detail.get("summary") or ""))
+
+        name = bgm_name if (bgm_name and has_chinese_chars(bgm_name)) else profile.name
+        original_name = profile.original_name
+        if not original_name and profile.name and normalize_for_match(profile.name) != normalize_for_match(name):
+            original_name = profile.name
+
+        description = (
+            bgm_summary
+            if bgm_summary and (not profile.description or needs_chinese_translation(profile.description))
+            else (profile.description or bgm_summary)
+        )
+
+        raw_gender = str(bgm_detail.get("gender") or "").strip()
+        if not raw_gender:
+            g_vals = _extract_infobox_values(infobox, ("性别",))
+            raw_gender = g_vals[0] if g_vals else ""
+        gender = profile.gender or BangumiClient._normalize_gender(raw_gender)
+
+        b_vals = _extract_infobox_values(infobox, ("生日",))
+        birthday = profile.birthday or (b_vals[0] if b_vals else "")
+        if not birthday and bgm_detail.get("birth_mon") and bgm_detail.get("birth_day"):
+            birthday = f"{bgm_detail['birth_mon']}月{bgm_detail['birth_day']}日"
+
+        h_vals = _extract_infobox_values(infobox, ("身高",))
+        height = profile.height or (h_vals[0] if h_vals else "")
+
+        image_url = profile.image_url or _extract_image(bgm_detail.get("images"))
+        bgm_url = f"{BGM_WEB_BASE}/character/{bgm_cid}"
+        return replace(
+            profile,
+            name=name,
+            original_name=original_name,
+            gender=gender,
+            birthday=birthday,
+            height=height,
+            description=description,
+            image_url=image_url,
+            is_nsfw_image=profile.is_nsfw_image or bool(bgm_detail.get("nsfw")),
+            sources=tuple(dict.fromkeys((BGM_SOURCE_NAME, *profile.sources))),
+            source_urls=tuple(dict.fromkeys(((BGM_SOURCE_NAME, bgm_url), *profile.source_urls))),
+        )
+
     async def _bridge_bgm_character_to_vndb(
         self,
         session: aiohttp.ClientSession,
         hit: BgmCharacterHit,
         matched_label: str,
     ) -> Optional[LookupResult]:
-        """当 Bangumi 角色条目关联的 R18 游戏被隐藏时，借用其原名/罗马音到 VNDB 检索对应作品。"""
+        """当 Bangumi 角色条目关联的 R18 游戏被隐藏时，借用其原名/罗马音到 VNDB 获取关联作品并保留中文简介。"""
         detail = None
         try:
             detail = await self.bangumi.get_character_detail(session, hit.character_id)
@@ -933,214 +991,199 @@ class GalgameAggregator:
             )
             sim = fuzzy_score(term, (best.original_name, best.name, *best.aliases))
             if sim >= 0.80 and best.vns:
-                vndb_cand = _Candidate(
-                    dimension=SCOPE_CHARACTER,
-                    source="vndb",
-                    score=sim,
-                    popularity=0.0,
-                    payload=best,
-                    matched_label=matched_label or hit.name,
+                profile = await self.vndb.get_character_profile(
+                    session,
+                    best,
+                    hide_spoilers=self.settings.hide_spoilers,
+                    max_works=self.settings.character_max_works,
                 )
-                return await self._resolve_character_candidate(session, vndb_cand)
+                if profile is None:
+                    continue
+                if detail:
+                    profile = self._merge_bgm_detail_into_profile(
+                        profile, detail, hit.character_id
+                    )
+                return LookupResult(
+                    match_type=MATCH_CHARACTER_PROFILE,
+                    matched_label=profile.name or matched_label,
+                    character=profile,
+                )
         return None
+
+    async def _enrich_vndb_character_with_bangumi(
+        self, session: aiohttp.ClientSession, profile: CharacterProfile
+    ) -> CharacterProfile:
+        """在多源聚合模式下，尝试用 Bangumi 补齐 VNDB 角色的中文名、中文简介与属性。"""
+        if self._in_cooldown("bangumi"):
+            return profile
+        if has_chinese_chars(profile.name) and profile.description and not needs_chinese_translation(profile.description):
+            return profile
+
+        query = profile.name or profile.original_name
+        if not query:
+            return profile
+        try:
+            hits = await self.bangumi.search_characters(session, query, limit=4)
+            for hit in hits[:2]:
+                detail = await self.bangumi.get_character_detail(session, hit.character_id)
+                if not detail:
+                    continue
+                aliases = _extract_infobox_values(
+                    detail.get("infobox"), ("简体中文名", "日文名", "别名", "罗马字")
+                )
+                sim = fuzzy_score(query, (hit.name, *aliases))
+                if sim < 0.88 and profile.original_name:
+                    sim = max(sim, fuzzy_score(profile.original_name, (hit.name, *aliases)))
+                if sim >= 0.88:
+                    self._mark_ok("bangumi")
+                    return self._merge_bgm_detail_into_profile(profile, detail, hit.character_id)
+        except SourceError:
+            self._mark_failed("bangumi")
+        return profile
 
     async def _resolve_character_candidate(
         self, session: aiohttp.ClientSession, cand: _Candidate
     ) -> Optional[LookupResult]:
-        main_only = self.settings.main_characters_only
-        max_chars = self.settings.max_characters
+        max_works = self.settings.character_max_works
         hide_spoilers = self.settings.hide_spoilers
 
         if cand.source == "bangumi":
             hit: BgmCharacterHit = cand.payload
-            game_subjects = await self.bangumi.get_character_game_subjects(
-                session, hit.character_id
+            profile = await self.bangumi.get_character_profile(
+                session, hit.character_id, max_works=max_works
             )
-            if not game_subjects:
-                # 若角色所属作品为 Bangumi 未登录隐藏的 R18 条目，在多源模式下自动用角色原名/罗马音桥接 VNDB
+            if profile is None:
+                # 若角色所属作品为 Bangumi 未登录隐藏的 R18 条目，在多源模式下自动桥接 VNDB；
+                # 若 VNDB 同样无关联 Galgame，则返回 None（严格限定仅返回 Galgame 角色）。
                 if self._is_multi_source() and not self._in_cooldown("vndb"):
-                    bridged = await self._bridge_bgm_character_to_vndb(
+                    return await self._bridge_bgm_character_to_vndb(
                         session, hit, cand.matched_label
                     )
-                    if bridged is not None:
-                        return bridged
                 return None
-            # 优先选取「主角」关联的游戏，并尽量选热度最高的本篇
-            top_subject_id = int(game_subjects[0]["id"])
-            work = await self.bangumi.get_work_detail(
-                session,
-                top_subject_id,
-                main_only=main_only,
-                max_characters=max_chars,
-                pinned_character_id=hit.character_id,
-            )
-            if work is None:
-                return None
-            if self._is_multi_source() and max_chars > 1 and len(work.characters) <= 1:
-                work = await self._supplement_work_characters_from_vndb(session, work)
             return LookupResult(
-                match_type=MATCH_CHARACTER,
-                matched_label=cand.matched_label or hit.name,
-                work=work,
+                match_type=MATCH_CHARACTER_PROFILE,
+                matched_label=profile.name,
+                character=profile,
             )
 
         if cand.source == "vndb":
             hit_v: VndbCharacterHit = cand.payload
-            vns = list(hit_v.vns)
-            if hide_spoilers:
-                non_spoiler = [v for v in vns if int(v.get("spoiler") or 0) == 0]
-                if non_spoiler:
-                    vns = non_spoiler
-            if not vns:
-                return None
-
-            role_prio = {"main": 0, "primary": 1, "side": 2, "appears": 3}
-            vns.sort(
-                key=lambda v: (
-                    role_prio.get(str(v.get("role") or ""), 4),
-                    -int(v.get("votecount") or 0),
-                )
+            profile = await self.vndb.get_character_profile(
+                session, hit_v, hide_spoilers=hide_spoilers, max_works=max_works
             )
-            chosen_vn_id = str(vns[0]["id"])
-            work = await self.vndb.get_work_detail(
-                session,
-                chosen_vn_id,
-                hide_spoilers=hide_spoilers,
-                main_only=main_only,
-                max_characters=max_chars,
-                pinned_char_id=hit_v.char_id,
-            )
-            if work is None:
+            if profile is None:
                 return None
             if self._is_multi_source():
-                work = await self._enrich_vndb_work_with_chinese(session, work)
+                profile = await self._enrich_vndb_character_with_bangumi(session, profile)
             return LookupResult(
-                match_type=MATCH_CHARACTER,
-                matched_label=cand.matched_label or hit_v.original_name or hit_v.name,
-                work=work,
+                match_type=MATCH_CHARACTER_PROFILE,
+                matched_label=profile.name,
+                character=profile,
             )
 
         return None
 
+    async def _enrich_vndb_studio_with_bangumi(
+        self,
+        session: aiohttp.ClientSession,
+        studio: StudioInfo,
+        producer: VndbProducerHit,
+    ) -> StudioInfo:
+        """在多源聚合模式下，用 Bangumi 补齐 VNDB 会社的中文名称与中文介绍。"""
+        if self._in_cooldown("bangumi"):
+            return studio
+        if studio.description and not needs_chinese_translation(studio.description):
+            return studio
+
+        query = studio.original_name or studio.name or producer.name
+        expected = (studio.name, studio.original_name, producer.name, producer.original_name, *producer.aliases)
+        try:
+            persons = await self.bangumi.search_persons(session, query, limit=4)
+            studio_hits = [
+                p
+                for p in persons
+                if p.person_type == 2 or "producer" in p.career or "developer" in p.career
+            ]
+            for person in studio_hits[:2]:
+                detail = await self.bangumi.get_person_detail(session, person.person_id)
+                if not detail:
+                    continue
+                aliases = _extract_infobox_values(detail.get("infobox"), ("简体中文名", "别名"))
+                sim = max(fuzzy_score(name, (person.name, *aliases)) for name in expected if name)
+                if sim >= 0.88:
+                    cn_names = _extract_infobox_values(detail.get("infobox"), ("简体中文名",))
+                    cn_summary = clean_plain_text(str(detail.get("summary") or ""))
+                    new_name = (
+                        cn_names[0]
+                        if cn_names and has_chinese_chars(cn_names[0])
+                        else studio.name
+                    )
+                    new_desc = cn_summary if cn_summary else studio.description
+                    bgm_url = f"{BGM_WEB_BASE}/person/{person.person_id}"
+                    self._mark_ok("bangumi")
+                    return replace(
+                        studio,
+                        name=new_name,
+                        description=new_desc,
+                        sources=tuple(dict.fromkeys((BGM_SOURCE_NAME, *studio.sources))),
+                        source_urls=tuple(
+                            dict.fromkeys(((BGM_SOURCE_NAME, bgm_url), *studio.source_urls))
+                        ),
+                    )
+        except SourceError:
+            self._mark_failed("bangumi")
+        return studio
+
     async def _resolve_studio_candidate(
         self, session: aiohttp.ClientSession, cand: _Candidate
     ) -> Optional[LookupResult]:
-        sort_mode = self.settings.studio_query_mode
-        main_only = self.settings.main_characters_only
-        max_chars = self.settings.max_characters
-        hide_spoilers = self.settings.hide_spoilers
+        sort_mode = self.settings.studio_work_sort
+        max_works = self.settings.studio_max_works
 
         if cand.source == "vndb":
             producer: VndbProducerHit = cand.payload
             hits = await self.vndb.get_producer_vns(
                 session,
                 producer.producer_id,
-                sort_mode="latest" if sort_mode == "latest" else "top_rated",
-                limit=8,
+                sort_mode=sort_mode,
+                limit=max_works,
             )
             studio = self.vndb.build_studio_info(producer, hits)
-            if sort_mode == "list":
-                return LookupResult(
-                    match_type=MATCH_STUDIO_LIST,
-                    matched_label=studio.name,
-                    studio=studio,
-                )
-            if not hits:
-                return LookupResult(
-                    match_type=MATCH_STUDIO_LIST,
-                    matched_label=studio.name,
-                    studio=studio,
-                )
-            top_vn = hits[0]
-            work = await self.vndb.get_work_detail(
-                session,
-                top_vn.vn_id,
-                hide_spoilers=hide_spoilers,
-                main_only=main_only,
-                max_characters=max_chars,
-            )
-            if work is None:
-                return None
             if self._is_multi_source():
-                work = await self._enrich_vndb_work_with_chinese(session, work)
-            others = studio.works[1:7]
+                studio = await self._enrich_vndb_studio_with_bangumi(
+                    session, studio, producer
+                )
             return LookupResult(
-                match_type=MATCH_STUDIO,
+                match_type=MATCH_STUDIO_LIST,
                 matched_label=studio.name,
-                work=work,
                 studio=studio,
-                other_studio_works=others,
             )
 
         if cand.source == "bangumi":
             person: BgmPersonHit = cand.payload
-            studio, subject_ids = await self.bangumi.build_studio_info(
+            studio, _ = await self.bangumi.build_studio_info(
                 session,
                 person,
-                sort_mode="latest" if sort_mode == "latest" else "top_rated",
-                limit=8,
+                sort_mode=sort_mode,
+                limit=max_works,
             )
-            if sort_mode == "list" or not subject_ids:
-                return LookupResult(
-                    match_type=MATCH_STUDIO_LIST,
-                    matched_label=studio.name,
-                    studio=studio,
-                )
-            work = await self.bangumi.get_work_detail(
-                session,
-                subject_ids[0],
-                main_only=main_only,
-                max_characters=max_chars,
-            )
-            if work is None:
-                return None
-            if self._is_multi_source() and max_chars > 1 and len(work.characters) <= 1:
-                work = await self._supplement_work_characters_from_vndb(session, work)
-            others = studio.works[1:7]
             return LookupResult(
-                match_type=MATCH_STUDIO,
+                match_type=MATCH_STUDIO_LIST,
                 matched_label=studio.name,
-                work=work,
                 studio=studio,
-                other_studio_works=others,
             )
 
         if cand.source == "ymgal":
             org_id = int(cand.payload)
-            studio = await self.ymgal.get_studio_info(session, org_id)
+            studio = await self.ymgal.get_studio_info(
+                session, org_id, sort_mode=sort_mode, limit=max_works
+            )
             if studio is None:
                 return None
-            if sort_mode == "list" or not studio.works:
-                return LookupResult(
-                    match_type=MATCH_STUDIO_LIST,
-                    matched_label=studio.name,
-                    studio=studio,
-                )
-            first = studio.works[0]
-            gid_text = first.source_url.rsplit("GA", 1)[-1] if "GA" in first.source_url else ""
-            if not gid_text.isdigit():
-                return LookupResult(
-                    match_type=MATCH_STUDIO_LIST,
-                    matched_label=studio.name,
-                    studio=studio,
-                )
-            work = await self.ymgal.get_work_detail(
-                session,
-                int(gid_text),
-                org_name_hint=studio.name,
-                main_only=main_only,
-                max_characters=max_chars,
-            )
-            if work is None:
-                return None
-            if self._is_multi_source() and max_chars > 1 and len(work.characters) <= 1:
-                work = await self._supplement_work_characters_from_vndb(session, work)
             return LookupResult(
-                match_type=MATCH_STUDIO,
+                match_type=MATCH_STUDIO_LIST,
                 matched_label=studio.name,
-                work=work,
                 studio=studio,
-                other_studio_works=studio.works[1:7],
             )
 
         return None

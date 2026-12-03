@@ -6,7 +6,15 @@ from typing import Any, Optional
 
 import aiohttp
 
-from .models import GalgameCharacter, GalgameWork, RelatedWork, SourceError, StudioInfo
+from .models import (
+    CharacterAppearance,
+    CharacterProfile,
+    GalgameCharacter,
+    GalgameWork,
+    RelatedWork,
+    SourceError,
+    StudioInfo,
+)
 from .settings import Settings
 from .text_utils import clean_plain_text
 
@@ -387,6 +395,133 @@ class BangumiClient:
         data = await self._request(session, "GET", f"/characters/{character_id}")
         return data if isinstance(data, dict) else None
 
+    async def get_character_persons(
+        self, session: aiohttp.ClientSession, character_id: int
+    ) -> list[dict[str, Any]]:
+        data = await self._request(session, "GET", f"/characters/{character_id}/persons")
+        return [item for item in data if isinstance(item, dict)] if isinstance(data, list) else []
+
+    @staticmethod
+    def _normalize_gender(raw: str) -> str:
+        val = raw.strip().lower()
+        if val in ("female", "f", "女", "女性"):
+            return "女"
+        if val in ("male", "m", "男", "男性"):
+            return "男"
+        return raw.strip()
+
+    async def get_character_profile(
+        self,
+        session: aiohttp.ClientSession,
+        character_id: int,
+        *,
+        max_works: int = 5,
+    ) -> Optional[CharacterProfile]:
+        """获取单个角色的完整档案（严格限定至少关联 1 部游戏作品）。"""
+        detail, game_subjects, persons = await asyncio.gather(
+            self.get_character_detail(session, character_id),
+            self.get_character_game_subjects(session, character_id),
+            self.get_character_persons(session, character_id),
+        )
+        if not detail or not game_subjects:
+            return None
+
+        infobox = detail.get("infobox")
+        orig_name = str(detail.get("name") or "").strip()
+        cn_names = _extract_infobox_values(infobox, ("简体中文名",))
+        display_name = cn_names[0] if cn_names else orig_name
+        if not display_name:
+            return None
+
+        raw_gender = str(detail.get("gender") or "").strip()
+        if not raw_gender:
+            g_vals = _extract_infobox_values(infobox, ("性别",))
+            raw_gender = g_vals[0] if g_vals else ""
+        gender = self._normalize_gender(raw_gender)
+
+        b_vals = _extract_infobox_values(infobox, ("生日",))
+        birthday = b_vals[0] if b_vals else ""
+        if not birthday and detail.get("birth_mon") and detail.get("birth_day"):
+            birthday = f"{detail['birth_mon']}月{detail['birth_day']}日"
+
+        h_vals = _extract_infobox_values(infobox, ("身高",))
+        height = h_vals[0] if h_vals else ""
+
+        # 提取配音 CV（优先匹配关联游戏条目）
+        game_id_set = {int(s["id"]) for s in game_subjects if isinstance(s.get("id"), int)}
+        cv_names: list[str] = []
+        for p in persons:
+            pname = str(p.get("name") or "").strip()
+            if not pname:
+                continue
+            sid = p.get("subject_id")
+            if isinstance(sid, int) and sid in game_id_set:
+                cv_names.append(pname)
+        if not cv_names:
+            for p in persons:
+                pname = str(p.get("name") or "").strip()
+                if pname:
+                    cv_names.append(pname)
+                    break
+        cv = " / ".join(dict.fromkeys(cv_names[:2]))
+
+        # 并发补拉前若干部关联游戏的发售日与评分，便于排序和展示
+        sem = asyncio.Semaphore(4)
+        sample = game_subjects[: max(max_works + 3, 8)]
+
+        async def _load_app(item: dict[str, Any]) -> CharacterAppearance:
+            sid = int(item["id"])
+            role = str(item.get("staff") or "").strip()
+            orig = str(item.get("name") or "").strip()
+            cn = str(item.get("name_cn") or "").strip()
+            release_date = ""
+            score: Optional[float] = None
+            total = 0
+            async with sem:
+                try:
+                    subj = await self._request(session, "GET", f"/subjects/{sid}")
+                except SourceError:
+                    subj = None
+            if isinstance(subj, dict):
+                orig = str(subj.get("name") or orig).strip()
+                cn = str(subj.get("name_cn") or cn).strip()
+                release_date = str(subj.get("date") or "").strip()
+                r = subj.get("rating") if isinstance(subj.get("rating"), dict) else {}
+                raw_score = r.get("score")
+                if isinstance(raw_score, (int, float)) and raw_score > 0:
+                    score = float(raw_score)
+                if isinstance(r.get("total"), int):
+                    total = int(r["total"])
+            return CharacterAppearance(
+                title=cn or orig,
+                original_title=orig,
+                release_date=release_date,
+                role=role,
+                rating=score,
+                vote_count=total,
+                source_url=f"{BGM_WEB_BASE}/subject/{sid}",
+            )
+
+        appearances = list(await asyncio.gather(*(_load_app(item) for item in sample)))
+        appearances.sort(
+            key=lambda a: (_CHAR_RELATION_RANK.get(a.role, 5), -a.vote_count)
+        )
+
+        return CharacterProfile(
+            name=display_name,
+            original_name=orig_name,
+            cv=cv,
+            gender=gender,
+            birthday=birthday,
+            height=height,
+            description=clean_plain_text(str(detail.get("summary") or "")),
+            image_url=_extract_image(detail.get("images")),
+            is_nsfw_image=bool(detail.get("nsfw")),
+            appearances=tuple(appearances[:max_works]),
+            sources=(BGM_SOURCE_NAME,),
+            source_urls=((BGM_SOURCE_NAME, f"{BGM_WEB_BASE}/character/{character_id}"),),
+        )
+
     async def get_work_detail(
         self,
         session: aiohttp.ClientSession,
@@ -561,9 +696,9 @@ class BangumiClient:
             str((detail.get("summary") if detail else "") or person_hit.short_summary)
         )
 
-        # 对前 12 个游戏并行获取详情以便拿到评分和发售日期
+        # 并行获取游戏详情以便拿到评分、发售日期与封面
         sem = asyncio.Semaphore(4)
-        sample = raw_games[:12]
+        sample = raw_games[: max(limit + 6, 16)]
 
         async def _load_subj(item: dict[str, Any]) -> Optional[dict[str, Any]]:
             sid = item["id"]
@@ -614,12 +749,15 @@ class BangumiClient:
                 )
             )
 
+        studio_url = f"{BGM_WEB_BASE}/person/{person_hit.person_id}"
         studio = StudioInfo(
             name=display_name,
             original_name=person_hit.name,
             description=summary,
-            source_url=f"{BGM_WEB_BASE}/person/{person_hit.person_id}",
+            source_url=studio_url,
             source=BGM_SOURCE_NAME,
+            sources=(BGM_SOURCE_NAME,),
+            source_urls=((BGM_SOURCE_NAME, studio_url),),
             works=tuple(related),
         )
         return studio, subject_ids

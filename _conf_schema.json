@@ -14,7 +14,7 @@
           "仅 VNDB（全量收录含 R18）"
         ],
         "default": "auto",
-        "hint": "推荐使用多源聚合：优先展示中文简介与角色资料，同时以 VNDB 兜底全量 R18 作品与社团/角色关联。"
+        "hint": "推荐使用多源聚合：优先展示中文简介与角色资料，同时以 VNDB 兜底全量 R18 作品、角色与会社信息。"
       },
       "bangumi_access_token": {
         "description": "Bangumi Access Token（选填）",
@@ -50,7 +50,7 @@
         "description": "英文/日文简介自动调用大模型翻译",
         "type": "bool",
         "default": true,
-        "hint": "当仅获取到英文或日文简介/角色介绍（如 VNDB 兜底）时，自动调用 AstrBot 当前大模型翻译为简体中文；翻译失败时自动回退原文。"
+        "hint": "当仅获取到英文或日文简介/角色介绍/会社介绍（如 VNDB 兜底）时，自动调用 AstrBot 当前大模型翻译为简体中文；翻译失败时自动回退原文。"
       }
     }
   },
@@ -58,35 +58,46 @@
     "description": "查询与匹配",
     "type": "object",
     "items": {
-      "studio_query_mode": {
-        "description": "按制作社团查询时的返回方式",
+      "studio_work_sort": {
+        "description": "/gal会社 作品排序方式",
         "type": "string",
-        "options": ["top_rated", "latest", "list"],
+        "options": ["top_rated", "latest"],
         "labels": [
-          "评分/热度最高代表作（首条附社团其他代表作列表）",
-          "最新发售作品（首条附社团其他代表作列表）",
-          "社团简介与热门代表作列表（每部一条含封面）"
+          "评分/热度由高到低",
+          "发售日期由新到旧"
         ],
         "default": "top_rated",
-        "hint": "控制查询制作社团（如 /gal 柚子社）时的返回内容。"
+        "hint": "控制 /gal会社 返回的相关作品列表排序顺序。"
+      },
+      "studio_max_works": {
+        "description": "/gal会社 最多展示作品数",
+        "type": "int",
+        "default": 10,
+        "hint": "单次 /gal会社 查询最多附带的作品消息条数（一个作品一条消息）。可设为 1–20。"
+      },
+      "character_max_works": {
+        "description": "/gal角色 最多展示关联作品数",
+        "type": "int",
+        "default": 5,
+        "hint": "单次 /gal角色 查询最多列出的关联 Galgame 作品数。可设为 1–15。"
       },
       "main_characters_only": {
-        "description": "仅展示主要角色",
+        "description": "/gal作品 仅展示主要角色",
         "type": "bool",
         "default": true,
-        "hint": "开启后优先且仅展示主角与主要角色，过滤次要配角与客串。"
+        "hint": "开启后 /gal作品 优先且仅展示主角与主要角色，过滤次要配角与客串。"
       },
       "max_characters": {
-        "description": "最多展示角色数",
+        "description": "/gal作品 最多展示角色数",
         "type": "int",
         "default": 8,
-        "hint": "单次查询最多附带的角色消息条数（一个角色一条消息）。可设为 0–20，设为 0 不附带角色介绍。"
+        "hint": "单次 /gal作品 查询最多附带的角色消息条数（一个角色一条消息）。可设为 0–20，设为 0 不附带角色介绍。"
       },
       "max_summary_length": {
-        "description": "剧情简介最大字数",
+        "description": "作品/会社简介最大字数",
         "type": "int",
         "default": 500,
-        "hint": "作品剧情简介超过此长度时自动截断。可设为 100–2000。"
+        "hint": "作品剧情简介或会社介绍超过此长度时自动截断。可设为 100–2000。"
       },
       "max_character_bio_length": {
         "description": "角色介绍最大字数",
@@ -104,19 +115,19 @@
         "description": "使用 QQ 合并转发聊天记录",
         "type": "bool",
         "default": true,
-        "hint": "适用于 OneBot v11（aiocqhttp）群聊和私聊。关闭或在其他平台时自动降级为普通图文回复。"
+        "hint": "适用于 /gal作品 与 /gal会社（OneBot v11 / aiocqhttp）。关闭或在其他平台时自动降级为普通图文回复；/gal角色 始终直接返回单条图文消息。"
       },
       "include_cover_image": {
-        "description": "附上作品宣传图",
+        "description": "附上作品宣传图/封面",
         "type": "bool",
         "default": true,
-        "hint": "开启后在第二条消息附上作品封面/宣传图。"
+        "hint": "开启后在 /gal作品 与 /gal会社 的消息中附上作品宣传图/封面。"
       },
       "include_character_images": {
         "description": "附上角色立绘",
         "type": "bool",
         "default": true,
-        "hint": "开启后在每条角色介绍消息中附上对应角色立绘。"
+        "hint": "开启后在 /gal作品 角色节点与 /gal角色 消息中附上对应角色立绘。"
       },
       "filter_nsfw_images": {
         "description": "过滤敏感/露骨图片",
@@ -128,19 +139,19 @@
         "description": "隐藏剧透内容与剧透角色",
         "type": "bool",
         "default": true,
-        "hint": "开启后会剔除简介中的剧透标记内容，并过滤高剧透等级角色。"
+        "hint": "开启后会剔除简介中的剧透标记内容，并过滤高剧透等级角色及剧透关联。"
       },
       "include_source_link": {
         "description": "显示数据来源链接",
         "type": "bool",
         "default": true,
-        "hint": "在作品信息末尾附上数据来源站点页面链接。"
+        "hint": "在作品、角色或会社信息末尾附上数据来源站点页面链接。"
       },
       "use_character_name_as_sender": {
         "description": "角色消息以角色名作为发送者昵称",
         "type": "bool",
         "default": true,
-        "hint": "开启后，聊天记录中每个角色介绍节点的发送者名称显示为该角色名。"
+        "hint": "开启后，/gal作品 聊天记录中每个角色介绍节点的发送者名称显示为该角色名。"
       }
     }
   },

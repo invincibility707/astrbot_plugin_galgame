@@ -426,7 +426,12 @@ class YmgalClient:
         return [char for char in results if char is not None]
 
     async def get_studio_info(
-        self, session: aiohttp.ClientSession, org_id: int
+        self,
+        session: aiohttp.ClientSession,
+        org_id: int,
+        *,
+        sort_mode: str = "top_rated",
+        limit: int = 10,
     ) -> Optional[StudioInfo]:
         org, games = await asyncio.gather(
             self.get_org_raw(session, org_id),
@@ -460,11 +465,14 @@ class YmgalClient:
                 )
             )
         related.sort(key=lambda w: w.release_date or "", reverse=True)
+        studio_url = f"{YMGAL_BASE}/OA{org_id}"
         return StudioInfo(
             name=name,
             original_name=orig,
             description=clean_plain_text(str(org.get("introduction") or "")),
-            source_url=f"{YMGAL_BASE}/OA{org_id}",
+            source_url=studio_url,
             source=YMGAL_SOURCE_NAME,
-            works=tuple(related),
+            sources=(YMGAL_SOURCE_NAME,),
+            source_urls=((YMGAL_SOURCE_NAME, studio_url),),
+            works=tuple(related[:limit]),
         )

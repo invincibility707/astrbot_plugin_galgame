@@ -4,7 +4,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 
 SOURCE_STRATEGIES = ("auto", "ymgal", "bangumi", "vndb")
-STUDIO_QUERY_MODES = ("top_rated", "latest", "list")
+STUDIO_WORK_SORTS = ("top_rated", "latest")
 
 
 def _group(config: Mapping, name: str) -> Mapping:
@@ -49,7 +49,9 @@ class Settings:
     enable_llm_translate: bool = True
 
     # 查询与匹配
-    studio_query_mode: str = "top_rated"
+    studio_work_sort: str = "top_rated"
+    studio_max_works: int = 10
+    character_max_works: int = 5
     main_characters_only: bool = True
     max_characters: int = 8
     max_summary_length: int = 500
@@ -79,6 +81,17 @@ class Settings:
         search = _group(mapping, "search")
         display = _group(mapping, "display")
         cache = _group(mapping, "cache")
+
+        # 向下兼容旧版配置项 studio_query_mode
+        legacy_sort = (
+            "latest"
+            if search.get("studio_query_mode") == "latest"
+            else defaults.studio_work_sort
+        )
+        studio_work_sort = _choice(
+            search, "studio_work_sort", legacy_sort, STUDIO_WORK_SORTS
+        )
+
         return cls(
             source_strategy=_choice(
                 source, "strategy", defaults.source_strategy, SOURCE_STRATEGIES
@@ -97,11 +110,12 @@ class Settings:
             enable_llm_translate=_flag(
                 source, "enable_llm_translate", defaults.enable_llm_translate
             ),
-            studio_query_mode=_choice(
-                search,
-                "studio_query_mode",
-                defaults.studio_query_mode,
-                STUDIO_QUERY_MODES,
+            studio_work_sort=studio_work_sort,
+            studio_max_works=_integer(
+                search, "studio_max_works", defaults.studio_max_works, 1, 20
+            ),
+            character_max_works=_integer(
+                search, "character_max_works", defaults.character_max_works, 1, 15
             ),
             main_characters_only=_flag(
                 search, "main_characters_only", defaults.main_characters_only

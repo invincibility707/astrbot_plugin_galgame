@@ -28,8 +28,10 @@ _PREFIX_MAP = {
     "男主": SCOPE_CHARACTER,
     "char": SCOPE_CHARACTER,
     "character": SCOPE_CHARACTER,
-    # 社团
+    # 会社 / 社团
+    "会社": SCOPE_STUDIO,
     "社团": SCOPE_STUDIO,
+    "制作会社": SCOPE_STUDIO,
     "制作社团": SCOPE_STUDIO,
     "制作商": SCOPE_STUDIO,
     "厂商": SCOPE_STUDIO,
