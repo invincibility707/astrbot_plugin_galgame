@@ -37,7 +37,7 @@ from .text_utils import (
     truncate_text,
 )
 
-PLUGIN_NAME = "基米 Galgame 助手"
+PLUGIN_NAME = "Galgame盒子"
 _JSON_FENCE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
 _THINK_BLOCK = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
 _TRANSLATE_TIMEOUT_SECONDS = 30.0
@@ -101,7 +101,7 @@ def _extract_llm_text(resp: Any) -> str:
 
 
 class JimiGalgamePlugin(Star):
-    """基米 Galgame 助手：支持 /gal作品、/gal角色、/gal会社 模糊查询。"""
+    """Galgame盒子：支持 /gal作品、/gal角色、/gal会社 模糊查询。"""
 
     def __init__(self, context: Context, config: Optional[AstrBotConfig] = None):
         super().__init__(context)

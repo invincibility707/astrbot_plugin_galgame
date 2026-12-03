@@ -1,4 +1,4 @@
-# 基米 Galgame 助手
+# Galgame盒子
 
 AstrBot 插件，聚合 **月幕Galgame（YMGal）**、**Bangumi** 与 **VNDB** 多源数据，提供独立的 Galgame 作品、角色与制作会社模糊查询指令。
 

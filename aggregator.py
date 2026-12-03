@@ -368,13 +368,13 @@ class GalgameAggregator:
                 self._mark_failed(src)
                 errors.append((src, outcome))
                 logger.warning(
-                    f"基米 Galgame 助手数据源 {src} 请求失败（冷却 {int(_COOLDOWN_SECONDS)}s）：{outcome}"
+                    f"Galgame盒子数据源 {src} 请求失败（冷却 {int(_COOLDOWN_SECONDS)}s）：{outcome}"
                 )
             elif isinstance(outcome, Exception):
                 self._mark_failed(src)
                 errors.append((src, SourceError(str(outcome))))
                 logger.warning(
-                    f"基米 Galgame 助手数据源 {src} 请求异常（冷却 {int(_COOLDOWN_SECONDS)}s）：{outcome}"
+                    f"Galgame盒子数据源 {src} 请求异常（冷却 {int(_COOLDOWN_SECONDS)}s）：{outcome}"
                 )
             else:
                 self._mark_ok(src)
@@ -565,11 +565,11 @@ class GalgameAggregator:
                 self._mark_ok("baike")
             except SourceError as exc:
                 self._mark_failed("baike")
-                logger.warning(f"基米 Galgame 助手百科桥接失败（冷却 {int(_COOLDOWN_SECONDS)}s）：{exc}")
+                logger.warning(f"Galgame盒子百科桥接失败（冷却 {int(_COOLDOWN_SECONDS)}s）：{exc}")
                 hint = None
             if hint is not None:
                 logger.info(
-                    f"基米 Galgame 助手百科桥接({scope}:{keyword}) -> "
+                    f"Galgame盒子百科桥接({scope}:{keyword}) -> "
                     f"names={list(hint.alias_names)}, works={list(hint.work_hints)}"
                 )
                 collected_aliases.extend(hint.alias_names)
@@ -621,7 +621,7 @@ class GalgameAggregator:
 
             if alias_names or work_hints:
                 logger.info(
-                    f"基米 Galgame 助手 LLM 别名扩展({scope}:{keyword}) -> "
+                    f"Galgame盒子 LLM 别名扩展({scope}:{keyword}) -> "
                     f"names={alias_names}, works={work_hints}"
                 )
                 collected_aliases.extend(alias_names)
@@ -1693,7 +1693,7 @@ class GalgameAggregator:
                 cn_sim = fuzzy_score(keyword, (profile.name, profile.original_name))
                 if cn_sim < 0.40:
                     logger.warning(
-                        f"基米 Galgame 助手拒绝疑似幻觉角色候选：查询「{keyword}」"
+                        f"Galgame盒子拒绝疑似幻觉角色候选：查询「{keyword}」"
                         f"但解析中文名为「{profile.name}」({profile.original_name})"
                     )
                     return None

@@ -1,1 +1,1 @@
-"""基米 Galgame 助手 AstrBot 插件。"""
+"""Galgame盒子 AstrBot 插件。"""

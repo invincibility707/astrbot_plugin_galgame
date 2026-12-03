@@ -1,6 +1,12 @@
 # 更新日志
 
-本文件记录「基米 Galgame 助手（`astrbot_plugin_galgame`）」的主要版本变更，最新版本排在最前。
+本文件记录「Galgame盒子（`astrbot_plugin_galgame`）」的主要版本变更，最新版本排在最前。
+
+## v2.0.4 - 2026-12-03
+
+### 变更
+- 插件展示名称更新为 **Galgame盒子**（同步更新 `metadata.yaml`、`/gal` 帮助标题、日志前缀与文档；插件标识 `astrbot_plugin_galgame` 与指令保持不变）。
+- 更换插件图标 `logo.png`（256×256 PNG）为用户提供的自定义图标。
 
 ## v2.0.3 - 2026-12-03
 
