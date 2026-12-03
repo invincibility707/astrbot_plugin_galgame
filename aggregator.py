@@ -77,6 +77,46 @@ def _is_valid_image_bytes(content_type: str, data: bytes) -> bool:
     return any(data.startswith(sig) for sig in _IMAGE_MAGIC_PREFIXES)
 
 
+def _supplement_missing_characters(
+    base: GalgameWork, extra: GalgameWork, max_characters: int
+) -> GalgameWork:
+    """当主来源角色过少（<=1）时，从备用来源按归一化名称去重补足缺失的主要角色。"""
+    if max_characters <= 0 or not extra.characters:
+        return base
+    seen_keys: set[str] = set()
+    merged: list[GalgameCharacter] = list(base.characters)
+    for ch in merged:
+        for alias in (ch.name, ch.original_name):
+            key = normalize_for_match(alias)
+            if key:
+                seen_keys.add(key)
+
+    added = False
+    for ch in extra.characters:
+        if len(merged) >= max_characters:
+            break
+        keys = [
+            k
+            for k in (normalize_for_match(ch.name), normalize_for_match(ch.original_name))
+            if k
+        ]
+        if any(k in seen_keys for k in keys):
+            continue
+        merged.append(ch)
+        seen_keys.update(keys)
+        added = True
+
+    if not added:
+        return base
+
+    return replace(
+        base,
+        characters=tuple(merged[:max_characters]),
+        sources=tuple(dict.fromkeys((*base.sources, *extra.sources))),
+        source_urls=tuple(dict.fromkeys((*base.source_urls, *extra.source_urls))),
+    )
+
+
 def _merge_work_chinese(base: GalgameWork, cn: GalgameWork) -> GalgameWork:
     """将中文来源（月幕 / Bangumi）的数据融合进基础作品（如 VNDB），优先保留中文简介与角色信息。"""
     title = cn.title if has_chinese_chars(cn.title) else (base.title or cn.title)
@@ -695,6 +735,13 @@ class GalgameAggregator:
                 main_only=main_only,
                 max_characters=max_chars,
             )
+            if (
+                work is not None
+                and self._is_multi_source()
+                and max_chars > 1
+                and len(work.characters) <= 1
+            ):
+                work = await self._supplement_work_characters_from_vndb(session, work)
         elif cand.source == "bangumi":
             hit_bgm: BgmSubjectHit = cand.payload
             work = await self.bangumi.get_work_detail(
@@ -703,6 +750,13 @@ class GalgameAggregator:
                 main_only=main_only,
                 max_characters=max_chars,
             )
+            if (
+                work is not None
+                and self._is_multi_source()
+                and max_chars > 1
+                and len(work.characters) <= 1
+            ):
+                work = await self._supplement_work_characters_from_vndb(session, work)
         elif cand.source == "vndb":
             hit_vn: VndbVnHit = cand.payload
             work = await self.vndb.get_work_detail(
@@ -714,6 +768,50 @@ class GalgameAggregator:
             )
             if work is not None and self._is_multi_source():
                 work = await self._enrich_vndb_work_with_chinese(session, work)
+        return work
+
+    async def _supplement_work_characters_from_vndb(
+        self, session: aiohttp.ClientSession, work: GalgameWork
+    ) -> GalgameWork:
+        """多源聚合模式下，若月幕或 Bangumi 仅收录了 0~1 名角色，自动用 VNDB 补足主要角色列表。"""
+        if self._in_cooldown("vndb"):
+            return work
+        query_terms = [t for t in dict.fromkeys((work.original_title, work.title)) if t]
+        if not query_terms:
+            return work
+        expected_names = (work.title, work.original_title, *work.aliases)
+        try:
+            hits = await self.vndb.search_vns(session, query_terms[0], limit=5)
+            best = max(
+                hits,
+                key=lambda h: fuzzy_score(h.original_title or h.title, expected_names),
+                default=None,
+            )
+            if best is None:
+                return work
+            sim = fuzzy_score(best.original_title or best.title, expected_names)
+            if sim < 0.85:
+                sim = max(
+                    sim,
+                    fuzzy_score(best.title, expected_names),
+                    *(fuzzy_score(a, expected_names) for a in best.aliases),
+                )
+            if sim < 0.85:
+                return work
+            vndb_work = await self.vndb.get_work_detail(
+                session,
+                best.vn_id,
+                hide_spoilers=self.settings.hide_spoilers,
+                main_only=self.settings.main_characters_only,
+                max_characters=self.settings.max_characters,
+            )
+            if vndb_work is not None:
+                self._mark_ok("vndb")
+                return _supplement_missing_characters(
+                    work, vndb_work, self.settings.max_characters
+                )
+        except SourceError:
+            self._mark_failed("vndb")
         return work
 
     async def _enrich_vndb_work_with_chinese(
@@ -878,6 +976,8 @@ class GalgameAggregator:
             )
             if work is None:
                 return None
+            if self._is_multi_source() and max_chars > 1 and len(work.characters) <= 1:
+                work = await self._supplement_work_characters_from_vndb(session, work)
             return LookupResult(
                 match_type=MATCH_CHARACTER,
                 matched_label=cand.matched_label or hit.name,
@@ -994,6 +1094,8 @@ class GalgameAggregator:
             )
             if work is None:
                 return None
+            if self._is_multi_source() and max_chars > 1 and len(work.characters) <= 1:
+                work = await self._supplement_work_characters_from_vndb(session, work)
             others = studio.works[1:7]
             return LookupResult(
                 match_type=MATCH_STUDIO,
@@ -1031,6 +1133,8 @@ class GalgameAggregator:
             )
             if work is None:
                 return None
+            if self._is_multi_source() and max_chars > 1 and len(work.characters) <= 1:
+                work = await self._supplement_work_characters_from_vndb(session, work)
             return LookupResult(
                 match_type=MATCH_STUDIO,
                 matched_label=studio.name,

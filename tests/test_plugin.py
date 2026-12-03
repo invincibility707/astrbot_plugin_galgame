@@ -152,7 +152,9 @@ from astrbot_plugin_galgame.aggregator import (  # noqa: E402
     GalgameAggregator,
     _Candidate,
     _merge_work_chinese,
+    _supplement_missing_characters,
 )
+from astrbot_plugin_galgame.bangumi_client import BangumiClient  # noqa: E402
 from astrbot_plugin_galgame.cache import ImageCache, TTLCache  # noqa: E402
 from astrbot_plugin_galgame.main import JimiGalgamePlugin, _parse_json_object  # noqa: E402
 from astrbot_plugin_galgame.matching import fuzzy_score, parse_gal_command  # noqa: E402
@@ -178,6 +180,8 @@ from astrbot_plugin_galgame.text_utils import (  # noqa: E402
     normalize_for_match,
     truncate_text,
 )
+from astrbot_plugin_galgame.vndb_client import VndbClient  # noqa: E402
+from astrbot_plugin_galgame.ymgal_client import YmgalClient  # noqa: E402
 
 
 class TestTextAndMatching(unittest.TestCase):
@@ -378,6 +382,55 @@ class TestCacheAndMerge(unittest.TestCase):
         self.assertIsNotNone(best_tie)
         self.assertEqual(best_tie.dimension, SCOPE_STUDIO)
 
+    def test_supplement_missing_characters_deduplicates(self):
+        ym_work = GalgameWork(
+            title="千恋＊万花",
+            characters=(
+                GalgameCharacter(
+                    name="有地将臣",
+                    original_name="有地 将臣",
+                    role="主角",
+                    description="本作男主角。",
+                ),
+            ),
+            sources=("月幕Galgame",),
+        )
+        vndb_work = GalgameWork(
+            title="千恋＊万花",
+            characters=(
+                GalgameCharacter(name="有地 将臣", original_name="Arichi Masaomi", role="主角"),
+                GalgameCharacter(name="朝武 芳乃", original_name="Tomotake Yoshino", role="主要角色"),
+                GalgameCharacter(name="常陸 茉子", original_name="Hitachi Mako", role="主要角色"),
+            ),
+            sources=("VNDB",),
+        )
+        merged = _supplement_missing_characters(ym_work, vndb_work, max_characters=8)
+        self.assertEqual([c.name for c in merged.characters], ["有地将臣", "朝武 芳乃", "常陸 茉子"])
+
+    def test_vndb_single_main_character_relaxes_to_include_side(self):
+        rows = [
+            {
+                "id": "c1",
+                "name": "Protagonist",
+                "original": "主人公",
+                "description": "MC",
+                "image": {"url": "https://t.vndb.org/1.jpg", "sexual": 0, "violence": 0},
+                "vns": [{"id": "v1", "role": "main", "spoiler": 0}],
+            },
+            {
+                "id": "c2",
+                "name": "Heroine A",
+                "original": "女主A",
+                "description": "A",
+                "image": {"url": "https://t.vndb.org/2.jpg", "sexual": 0, "violence": 0},
+                "vns": [{"id": "v1", "role": "side", "spoiler": 0}],
+            },
+        ]
+        chars = VndbClient._build_characters(
+            "v1", rows, {}, hide_spoilers=True, main_only=True, max_characters=8, pinned_char_id=None
+        )
+        self.assertEqual(len(chars), 2)
+
 
 class TestPluginFlow(unittest.IsolatedAsyncioTestCase):
     def _sample_work(self, english: bool = False) -> GalgameWork:
@@ -546,6 +599,56 @@ class TestPluginFlow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(ev_list.sent_chains[0].chain[0].nodes), 3)
 
         await plugin.terminate()
+
+    async def test_ymgal_and_bangumi_single_protagonist_include_heroines(self):
+        # 回归测试：月幕中仅男主标为 characterPosition=1、其余女主标为 2 时，仍返回所有主要角色
+        ym = YmgalClient(Settings())
+        char_details = {
+            101: {"name": "有地 将臣", "chineseName": "有地将臣", "introduction": "男主角。", "mainImg": "https://img/101.jpg"},
+            102: {"name": "朝武 芳乃", "chineseName": "朝武芳乃", "introduction": "穗织神社巫女姬。", "mainImg": "https://img/102.jpg"},
+            103: {"name": "常陸 茉子", "chineseName": "常陆茉子", "introduction": "侍奉芳乃的忍者。", "mainImg": "https://img/103.jpg"},
+            104: {"name": "ムラサメ", "chineseName": "丛雨", "introduction": "神刀丛雨丸的管理者。", "mainImg": "https://img/104.jpg"},
+        }
+
+        async def _fake_ym_char(session, cid):
+            return char_details.get(cid)
+
+        ym.get_character_raw = _fake_ym_char
+        ym_chars = await ym._build_characters(
+            None,
+            [
+                {"cid": 101, "cvId": None, "characterPosition": 1},
+                {"cid": 102, "cvId": 202, "characterPosition": 2},
+                {"cid": 103, "cvId": 203, "characterPosition": 2},
+                {"cid": 104, "cvId": 204, "characterPosition": 2},
+            ],
+            {},
+            {"202": {"name": "遥そら"}, "203": {"name": "小鳥居夕花"}, "204": {"name": "佐藤みかん"}},
+            main_only=True,
+            max_characters=8,
+        )
+        self.assertEqual(
+            [c.name for c in ym_chars],
+            ["有地将臣", "朝武芳乃", "常陆茉子", "丛雨"],
+        )
+        self.assertEqual(ym_chars[0].role, "主角")
+        self.assertEqual(ym_chars[1].role, "主要角色")
+
+        # 回归测试：Bangumi 仅 1 人标为「主角」时自动补足后续角色
+        bgm = BangumiClient(Settings())
+        bgm.get_character_detail = AsyncMock(return_value=None)
+        bgm_chars = await bgm._build_characters(
+            None,
+            [
+                {"id": 1, "name": "有地将臣", "relation": "主角", "summary": "男主"},
+                {"id": 2, "name": "朝武芳乃", "relation": "配角", "summary": "女主1"},
+                {"id": 3, "name": "常陆茉子", "relation": "配角", "summary": "女主2"},
+            ],
+            main_only=True,
+            max_characters=8,
+            pinned_character_id=None,
+        )
+        self.assertEqual([c.name for c in bgm_chars], ["有地将臣", "朝武芳乃", "常陆茉子"])
 
 
 if __name__ == "__main__":

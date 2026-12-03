@@ -119,6 +119,9 @@ class YmgalClient:
                     if resp.status in (401, 403) and attempt == 0:
                         self._token = None
                         continue
+                    if resp.status == 429 and attempt == 0:
+                        await asyncio.sleep(0.5)
+                        continue
                     if resp.status != 200:
                         raise SourceError(f"月幕接口返回 HTTP {resp.status}")
                     body = await resp.json(content_type=None)
@@ -132,6 +135,9 @@ class YmgalClient:
             code = body.get("code")
             if code in (401, 403) and attempt == 0:
                 self._token = None
+                continue
+            if code == 429 and attempt == 0:
+                await asyncio.sleep(0.5)
                 continue
             if code == 614 or code == 404:
                 return None
@@ -303,6 +309,16 @@ class YmgalClient:
             restricted=game.get("restricted") if isinstance(game.get("restricted"), bool) else None,
         )
 
+    @staticmethod
+    def _parse_int(value: Any) -> Optional[int]:
+        if isinstance(value, bool):
+            return None
+        if isinstance(value, int):
+            return value
+        if isinstance(value, str) and value.strip().isdigit():
+            return int(value.strip())
+        return None
+
     async def _build_characters(
         self,
         session: aiohttp.ClientSession,
@@ -316,29 +332,51 @@ class YmgalClient:
         if max_characters <= 0 or not relations:
             return []
 
-        valid_rels = [r for r in relations if isinstance(r, dict) and isinstance(r.get("cid"), int)]
+        valid_rels: list[tuple[int, int, dict[str, Any]]] = []
+        for idx, rel in enumerate(relations):
+            if not isinstance(rel, dict):
+                continue
+            cid = self._parse_int(rel.get("cid"))
+            if cid is None:
+                continue
+            pos = self._parse_int(rel.get("characterPosition"))
+            valid_rels.append((cid, pos if pos is not None else 99, rel))
         if not valid_rels:
             return []
 
-        main_rels = [r for r in valid_rels if r.get("characterPosition") == 1]
-        side_rels = [r for r in valid_rels if r.get("characterPosition") != 1]
-        selected = (main_rels if main_rels else valid_rels) if main_only else (main_rels + side_rels)
-        selected = selected[:max_characters]
+        main_rels = [item for item in valid_rels if item[1] == 1]
+        # 月幕部分作品仅将单一主人公标为 1（主角），其余可攻略女主标为 2（配角）。
+        # 当标记为 1 的角色 <= 1 人时，不能丢弃 position=2 的主要女主，应顺位补足。
+        other_rels = [item for item in valid_rels if item[1] != 1]
+        other_rels.sort(key=lambda item: (0 if item[1] == 2 else 1))
 
-        sem = asyncio.Semaphore(3)
+        if main_only and len(main_rels) >= 2:
+            selected = main_rels[:max_characters]
+            promote_pos2 = False
+        else:
+            selected = (main_rels + other_rels)[:max_characters]
+            promote_pos2 = len(main_rels) <= 1
 
-        async def _load_one(rel: dict[str, Any]) -> Optional[GalgameCharacter]:
-            cid = rel["cid"]
-            cv_id = rel.get("cvId")
-            is_main = rel.get("characterPosition") == 1
-            role = "主角" if is_main else "配角"
+        sem = asyncio.Semaphore(2)
+
+        async def _load_one(item: tuple[int, int, dict[str, Any]]) -> Optional[GalgameCharacter]:
+            cid, pos, rel = item
+            cv_id = self._parse_int(rel.get("cvId"))
+            is_main = pos == 1 or (promote_pos2 and pos == 2)
+            if pos == 1:
+                role = "主角"
+            elif promote_pos2 and pos == 2:
+                role = "主要角色"
+            else:
+                role = "配角"
+
             cv_name = ""
             if cv_id is not None:
-                cv_entry = pid_mapping.get(str(cv_id))
+                cv_entry = pid_mapping.get(str(cv_id)) or pid_mapping.get(cv_id)
                 if isinstance(cv_entry, dict):
                     cv_name = str(cv_entry.get("name") or "").strip()
 
-            base_entry = cid_mapping.get(str(cid))
+            base_entry = cid_mapping.get(str(cid)) or cid_mapping.get(cid)
             fallback_name = (
                 str(base_entry.get("name") or "").strip()
                 if isinstance(base_entry, dict)
@@ -384,7 +422,7 @@ class YmgalClient:
                 source=YMGAL_SOURCE_NAME,
             )
 
-        results = await asyncio.gather(*(_load_one(rel) for rel in selected))
+        results = await asyncio.gather(*(_load_one(item) for item in selected))
         return [char for char in results if char is not None]
 
     async def get_studio_info(

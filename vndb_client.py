@@ -533,8 +533,8 @@ class VndbClient:
             )
             ranked.append((0 if is_pinned else 1, role_rank, idx, char))
 
-        # 如果仅主要角色过滤后为空，放宽一次以保证仍有角色展示
-        if not ranked and main_only:
+        # 如果仅主要角色过滤后为空或仅剩 1 名主人公，放宽一次以补足其他主要登场角色
+        if len(ranked) <= 1 and main_only and len(rows) > len(ranked):
             return VndbClient._build_characters(
                 vn_id,
                 rows,

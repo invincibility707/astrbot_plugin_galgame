@@ -486,7 +486,8 @@ class BangumiClient:
                 if c.get("relation") in ("主角", "主要角色")
                 or (pinned_character_id and c.get("id") == pinned_character_id)
             ]
-            selected = mains if mains else valid
+            # 若仅 1 名角色标为主角（例如只标了男主），顺位补足其余角色避免遗漏主要女主
+            selected = mains if len(mains) >= 2 else valid
         else:
             selected = valid
         selected = selected[:max_characters]
