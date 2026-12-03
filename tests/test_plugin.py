@@ -449,6 +449,16 @@ class TestCacheAndMerge(unittest.TestCase):
         self.assertIsNotNone(best)
         self.assertEqual(best.dimension, SCOPE_STUDIO)
 
+    def test_character_ranking_prefers_exact_alias_and_higher_popularity(self):
+        agg = GalgameAggregator(Settings())
+        cands = [
+            _Candidate(SCOPE_CHARACTER, "bangumi", 0.92, 1.0, "sonoko", "叢雨園子"),
+            _Candidate(SCOPE_CHARACTER, "vndb", 0.92, 3.0, "ayu", "叢雨 あゆ"),
+            _Candidate(SCOPE_CHARACTER, "bangumi", 1.0, 509.0, "murasame", "丛雨"),
+        ]
+        ranked = agg._rank_candidates(cands, SCOPE_CHARACTER)
+        self.assertEqual(ranked[0].payload, "murasame")
+
 
 class TestPluginCommands(unittest.IsolatedAsyncioTestCase):
     def _sample_work(self, english: bool = False) -> GalgameWork:

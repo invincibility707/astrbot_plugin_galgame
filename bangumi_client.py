@@ -99,6 +99,7 @@ class BgmCharacterHit:
     summary: str
     image_url: str
     nsfw: bool
+    collects: int = 0
 
 
 @dataclass(frozen=True)
@@ -109,6 +110,7 @@ class BgmPersonHit:
     person_type: int
     career: tuple[str, ...]
     short_summary: str
+    collects: int = 0
 
 
 def _extract_infobox_values(infobox: Any, target_keys: tuple[str, ...]) -> list[str]:
@@ -267,7 +269,7 @@ class BangumiClient:
         return hits
 
     async def search_characters(
-        self, session: aiohttp.ClientSession, keyword: str, limit: int = 8
+        self, session: aiohttp.ClientSession, keyword: str, limit: int = 15
     ) -> list[BgmCharacterHit]:
         trimmed = keyword.strip()
         if not trimmed:
@@ -291,7 +293,11 @@ class BangumiClient:
             if not isinstance(cid, int):
                 continue
             infobox = item.get("infobox")
-            aliases = _extract_infobox_values(infobox, ("简体中文名", "别名", "纯假名", "罗马字"))
+            aliases = _extract_infobox_values(
+                infobox, ("简体中文名", "别名", "日文名", "纯假名", "罗马字", "英文名", "昵称")
+            )
+            stat = item.get("stat") if isinstance(item.get("stat"), dict) else {}
+            collects = int(stat.get("collects") or 0) if isinstance(stat.get("collects"), int) else 0
             hits.append(
                 BgmCharacterHit(
                     character_id=cid,
@@ -300,6 +306,7 @@ class BangumiClient:
                     summary=clean_plain_text(str(item.get("summary") or "")),
                     image_url=_extract_image(item.get("images")),
                     nsfw=bool(item.get("nsfw")),
+                    collects=collects,
                 )
             )
         return hits
@@ -350,6 +357,8 @@ class BangumiClient:
             )
             infobox = item.get("infobox")
             aliases = _extract_infobox_values(infobox, ("简体中文名", "别名"))
+            stat = item.get("stat") if isinstance(item.get("stat"), dict) else {}
+            collects = int(stat.get("collects") or 0) if isinstance(stat.get("collects"), int) else 0
             hits.append(
                 BgmPersonHit(
                     person_id=pid,
@@ -358,6 +367,7 @@ class BangumiClient:
                     person_type=int(item.get("type") or 0),
                     career=career,
                     short_summary=clean_plain_text(str(item.get("short_summary") or "")),
+                    collects=collects,
                 )
             )
         return hits

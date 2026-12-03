@@ -366,7 +366,7 @@ class GalgameAggregator:
             return None
 
         result: Optional[LookupResult] = None
-        for cand in ordered_candidates[:6]:
+        for cand in ordered_candidates[:8]:
             result = await self._resolve_candidate(session, cand)
             if result is not None:
                 break
@@ -432,9 +432,9 @@ class GalgameAggregator:
         if want_work:
             sub_tasks.append(("work", self.bangumi.search_subjects(session, keyword, limit=8)))
         if want_char:
-            sub_tasks.append(("char", self.bangumi.search_characters(session, keyword, limit=6)))
+            sub_tasks.append(("char", self.bangumi.search_characters(session, keyword, limit=15)))
         if want_studio:
-            sub_tasks.append(("studio", self.bangumi.search_persons(session, keyword, limit=6)))
+            sub_tasks.append(("studio", self.bangumi.search_persons(session, keyword, limit=10)))
 
         outcomes = await asyncio.gather(
             *(coro for _, coro in sub_tasks), return_exceptions=True
@@ -472,30 +472,49 @@ class GalgameAggregator:
                         )
 
             elif kind == "char":
-                # 对前 2 个命中角色补拉详情以便读取简体中文名与别名（search 接口不含 infobox）
-                top_hits: list[BgmCharacterHit] = list(res[:3])
-                detail_tasks = [
-                    self.bangumi.get_character_detail(session, h.character_id)
-                    for h in top_hits[:2]
+                # Bangumi search/characters 已直接携带 infobox 与 stat.collects，无需截断到前 3 条；
+                # 仅在返回项缺少别名信息时为前 2 条补拉详情。
+                top_hits: list[BgmCharacterHit] = list(res[:15])
+                missing_alias_indices = [
+                    idx for idx, h in enumerate(top_hits[:2]) if not h.aliases
                 ]
-                char_details = await asyncio.gather(*detail_tasks, return_exceptions=True)
+                extra_details: dict[int, dict[str, Any]] = {}
+                if missing_alias_indices:
+                    detail_results = await asyncio.gather(
+                        *(
+                            self.bangumi.get_character_detail(
+                                session, top_hits[i].character_id
+                            )
+                            for i in missing_alias_indices
+                        ),
+                        return_exceptions=True,
+                    )
+                    for idx, det in zip(missing_alias_indices, detail_results):
+                        if isinstance(det, dict):
+                            extra_details[idx] = det
+
                 for idx, hit in enumerate(top_hits):
                     aliases = list(hit.aliases)
-                    if idx < len(char_details) and isinstance(char_details[idx], dict):
+                    if idx in extra_details:
                         extra = _extract_infobox_values(
-                            char_details[idx].get("infobox"),
-                            ("简体中文名", "别名", "纯假名", "罗马字"),
+                            extra_details[idx].get("infobox"),
+                            ("简体中文名", "别名", "日文名", "纯假名", "罗马字", "英文名", "昵称"),
                         )
                         aliases.extend(extra)
                     score = fuzzy_score(keyword, (hit.name, *aliases))
                     if score >= _MIN_MATCH_SCORE:
-                        display = aliases[0] if aliases and has_chinese_chars(aliases[0]) else hit.name
+                        display = (
+                            aliases[0]
+                            if aliases and has_chinese_chars(aliases[0])
+                            else hit.name
+                        )
+                        popularity = float(hit.collects) if hit.collects > 0 else max(1.0 - idx * 0.05, 0.1)
                         candidates.append(
                             _Candidate(
                                 dimension=SCOPE_CHARACTER,
                                 source="bangumi",
                                 score=score,
-                                popularity=100.0 - idx * 10.0,
+                                popularity=popularity,
                                 payload=hit,
                                 matched_label=display,
                             )
@@ -508,29 +527,47 @@ class GalgameAggregator:
                     for h in res
                     if isinstance(h, BgmPersonHit)
                     and (h.person_type == 2 or "producer" in h.career or "developer" in h.career)
-                ][:3]
-                detail_tasks = [
-                    self.bangumi.get_person_detail(session, h.person_id)
-                    for h in studio_hits[:2]
+                ][:6]
+                missing_alias_indices = [
+                    idx for idx, h in enumerate(studio_hits[:2]) if not h.aliases
                 ]
-                person_details = await asyncio.gather(*detail_tasks, return_exceptions=True)
+                extra_person_details: dict[int, dict[str, Any]] = {}
+                if missing_alias_indices:
+                    person_details = await asyncio.gather(
+                        *(
+                            self.bangumi.get_person_detail(
+                                session, studio_hits[i].person_id
+                            )
+                            for i in missing_alias_indices
+                        ),
+                        return_exceptions=True,
+                    )
+                    for idx, det in zip(missing_alias_indices, person_details):
+                        if isinstance(det, dict):
+                            extra_person_details[idx] = det
+
                 for idx, hit in enumerate(studio_hits):
                     aliases = list(hit.aliases)
-                    if idx < len(person_details) and isinstance(person_details[idx], dict):
+                    if idx in extra_person_details:
                         extra = _extract_infobox_values(
-                            person_details[idx].get("infobox"),
+                            extra_person_details[idx].get("infobox"),
                             ("简体中文名", "别名"),
                         )
                         aliases.extend(extra)
                     score = fuzzy_score(keyword, (hit.name, *aliases))
                     if score >= _MIN_MATCH_SCORE:
-                        display = aliases[0] if aliases and has_chinese_chars(aliases[0]) else hit.name
+                        display = (
+                            aliases[0]
+                            if aliases and has_chinese_chars(aliases[0])
+                            else hit.name
+                        )
+                        popularity = float(hit.collects) if hit.collects > 0 else max(50.0 - idx * 5.0, 1.0)
                         candidates.append(
                             _Candidate(
                                 dimension=SCOPE_STUDIO,
                                 source="bangumi",
                                 score=score,
-                                popularity=80.0 - idx * 10.0,
+                                popularity=popularity,
                                 payload=hit,
                                 matched_label=display,
                             )
@@ -970,16 +1007,18 @@ class GalgameAggregator:
             detail = None
 
         query_names: list[str] = []
+        # 优先使用 Bangumi 原名（常为日文原名/假名，如「ムラサメ」）及罗马字/英文名去 VNDB 精准匹配
+        if hit.name:
+            query_names.append(hit.name)
         if detail:
-            for key in ("罗马字", "日文名", "纯假名", "别名", "简体中文名"):
+            for key in ("罗马字", "日文名", "纯假名", "英文名", "别名", "简体中文名"):
                 query_names.extend(_extract_infobox_values(detail.get("infobox"), (key,)))
-        query_names.append(hit.name)
         query_names.extend(hit.aliases)
         deduped = list(dict.fromkeys(n.strip() for n in query_names if n and n.strip()))
 
-        for term in deduped[:4]:
+        for term in deduped[:5]:
             try:
-                vndb_chars = await self.vndb.search_characters(session, term, limit=5)
+                vndb_chars = await self.vndb.search_characters(session, term, limit=8)
             except SourceError:
                 self._mark_failed("vndb")
                 return None
@@ -987,7 +1026,10 @@ class GalgameAggregator:
                 continue
             best = max(
                 vndb_chars,
-                key=lambda c: fuzzy_score(term, (c.original_name, c.name, *c.aliases)),
+                key=lambda c: (
+                    round(fuzzy_score(term, (c.original_name, c.name, *c.aliases)), 4),
+                    max((int(v.get("votecount") or 0) for v in c.vns), default=0),
+                ),
             )
             sim = fuzzy_score(term, (best.original_name, best.name, *best.aliases))
             if sim >= 0.80 and best.vns:
