@@ -1,17 +1,12 @@
 from __future__ import annotations
 
 import asyncio
-import logging
 from dataclasses import dataclass, replace
 from time import monotonic
 from typing import Any, Awaitable, Callable, Optional
 
 import aiohttp
-
-try:
-    from astrbot.api import logger
-except ImportError:  # pragma: no cover
-    logger = logging.getLogger(__name__)
+from astrbot.api import logger
 
 from .baike_client import BaikeHintClient
 from .bangumi_client import (

@@ -2,6 +2,11 @@
 
 本文件记录「Galgame盒子（`astrbot_plugin_galgame`）」的主要版本变更，最新版本排在最前。
 
+## v2.0.5 - 2026-12-03
+
+### 修复
+- 遵循 AstrBot 插件规范，移除 `aggregator.py` 中的 Python 内置 `logging` 模块导入及回退逻辑，统一仅使用 `from astrbot.api import logger`。
+
 ## v2.0.4 - 2026-12-03
 
 ### 变更
