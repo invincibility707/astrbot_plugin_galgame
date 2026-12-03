@@ -39,7 +39,9 @@ from .text_utils import (
 
 PLUGIN_NAME = "基米 Galgame 助手"
 _JSON_FENCE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
+_THINK_BLOCK = re.compile(r"<think>.*?</think>", re.IGNORECASE | re.DOTALL)
 _TRANSLATE_TIMEOUT_SECONDS = 30.0
+_ALIAS_TIMEOUT_SECONDS = 12.0
 
 
 def command_body(event: AstrMessageEvent) -> str:
@@ -51,19 +53,30 @@ def command_body(event: AstrMessageEvent) -> str:
 def _parse_json_object(raw_text: str) -> Optional[dict[str, Any]]:
     if not raw_text:
         return None
-    text = raw_text.strip()
+    text = _THINK_BLOCK.sub("", raw_text).strip()
+    if not text:
+        return None
     fence = _JSON_FENCE.search(text)
     if fence:
-        text = fence.group(1)
-    start = text.find("{")
-    end = text.rfind("}")
-    if start == -1 or end <= start:
-        return None
-    try:
-        parsed = json.loads(text[start : end + 1])
-    except ValueError:
-        return None
-    return parsed if isinstance(parsed, dict) else None
+        try:
+            parsed = json.loads(fence.group(1))
+            if isinstance(parsed, dict):
+                return parsed
+        except ValueError:
+            pass
+    decoder = json.JSONDecoder()
+    pos = 0
+    while True:
+        start = text.find("{", pos)
+        if start == -1:
+            return None
+        try:
+            obj, _ = decoder.raw_decode(text, start)
+            if isinstance(obj, dict):
+                return obj
+        except ValueError:
+            pass
+        pos = start + 1
 
 
 def _extract_llm_text(resp: Any) -> str:
@@ -73,6 +86,15 @@ def _extract_llm_text(resp: Any) -> str:
         val = getattr(resp, attr, None)
         if isinstance(val, str) and val.strip():
             return val.strip()
+    result_chain = getattr(resp, "result_chain", None)
+    get_plain = getattr(result_chain, "get_plain_text", None)
+    if callable(get_plain):
+        try:
+            plain = get_plain()
+            if isinstance(plain, str) and plain.strip():
+                return plain.strip()
+        except Exception:
+            pass
     if isinstance(resp, str):
         return resp.strip()
     return ""
@@ -225,48 +247,61 @@ class JimiGalgamePlugin(Star):
                 yield reply
 
     async def _call_astrbot_llm(
-        self, event: AstrMessageEvent, system_prompt: str, user_prompt: str
+        self,
+        event: AstrMessageEvent,
+        system_prompt: str,
+        user_prompt: str,
+        *,
+        timeout: float = _TRANSLATE_TIMEOUT_SECONDS,
+        purpose: str = "翻译",
     ) -> str:
         umo = getattr(event, "unified_msg_origin", None)
 
         # 优先使用 AstrBot v4 推荐接口：get_current_chat_provider_id + llm_generate
         get_pid = getattr(self.context, "get_current_chat_provider_id", None)
         llm_generate = getattr(self.context, "llm_generate", None)
+        invoked_v4_api = False
         if callable(get_pid) and callable(llm_generate):
+            provider_id = None
             try:
                 provider_id = await get_pid(umo=umo)
-                if provider_id:
+            except Exception as exc:
+                logger.warning(f"{PLUGIN_NAME}获取当前对话模型失败：{exc}")
+            if provider_id:
+                invoked_v4_api = True
+                try:
                     resp = await asyncio.wait_for(
                         llm_generate(
                             chat_provider_id=provider_id,
                             prompt=user_prompt,
                             system_prompt=system_prompt,
                         ),
-                        timeout=_TRANSLATE_TIMEOUT_SECONDS,
+                        timeout=timeout,
                     )
                     text = _extract_llm_text(resp)
                     if text:
                         return text
-            except TypeError:
-                try:
-                    provider_id = await get_pid(umo=umo)
-                    if provider_id:
+                except TypeError:
+                    try:
                         resp = await asyncio.wait_for(
                             llm_generate(
                                 chat_provider_id=provider_id,
                                 prompt=f"{system_prompt}\n\n{user_prompt}",
                             ),
-                            timeout=_TRANSLATE_TIMEOUT_SECONDS,
+                            timeout=timeout,
                         )
                         text = _extract_llm_text(resp)
                         if text:
                             return text
+                    except Exception as exc:
+                        logger.warning(f"{PLUGIN_NAME}调用 llm_generate {purpose}失败：{exc}")
                 except Exception as exc:
-                    logger.warning(f"{PLUGIN_NAME}调用 llm_generate 翻译失败：{exc}")
-            except Exception as exc:
-                logger.warning(f"{PLUGIN_NAME}调用 llm_generate 翻译失败：{exc}")
+                    logger.warning(f"{PLUGIN_NAME}调用 llm_generate {purpose}失败：{exc}")
 
-        # 兼容旧版 AstrBot：get_using_provider_async / get_using_provider
+        # 仅在旧版 AstrBot 未提供 llm_generate / provider_id 时回退到 text_chat，避免对已限流(429)模型重复请求
+        if invoked_v4_api:
+            return ""
+
         provider = None
         get_prov_async = getattr(self.context, "get_using_provider_async", None)
         if callable(get_prov_async):
@@ -292,11 +327,11 @@ class JimiGalgamePlugin(Star):
             try:
                 resp = await asyncio.wait_for(
                     text_chat(prompt=user_prompt, system_prompt=system_prompt),
-                    timeout=_TRANSLATE_TIMEOUT_SECONDS,
+                    timeout=timeout,
                 )
                 return _extract_llm_text(resp)
             except Exception as exc:
-                logger.warning(f"{PLUGIN_NAME}调用 text_chat 翻译失败：{exc}")
+                logger.warning(f"{PLUGIN_NAME}调用 text_chat {purpose}失败：{exc}")
 
         return ""
 
@@ -311,30 +346,39 @@ class JimiGalgamePlugin(Star):
 
         if scope == SCOPE_CHARACTER:
             system_prompt = (
-                "你是一位熟悉 Galgame（视觉小说）文化与数据库（VNDB/月幕/Bangumi）的专家。"
-                "用户会输入一个中文 Galgame 角色名或常用外号（如「丛雨」「幼刀」「亚托莉」「樱小路露娜」）。"
-                "请识别其中最知名、玩家最常指代的 Galgame 角色，并输出严格 JSON："
-                '{"names": ["日文原名(片假名或日文汉字)", "英文或罗马音名"], "works": ["代表作品中文名或原名"]}。'
-                "若它不是任何已知的 Galgame 角色（例如纯热血少年漫角色），返回 {\"names\": [], \"works\": []}。"
-                "只输出合法 JSON，不要输出任何额外解释。"
+                "你是一位熟悉 Galgame（视觉小说）数据库（VNDB/月幕/Bangumi）的专家。"
+                "用户输入中文 Galgame 角色名或常用外号时，请先确定其所属代表作品，再给出精确的日文原名与罗马音，输出严格 JSON："
+                '{"works": ["代表作品中文名或原名"], "names": ["角色日文原名(精确的假名或日文汉字)", "英文或罗马音名"]}。\n'
+                "示例1：输入「幼刀」-> "
+                '{"works": ["千恋＊万花", "Senren * Banka"], "names": ["ムラサメ", "Murasame"]}\n'
+                "示例2：输入「亚托莉」-> "
+                '{"works": ["ATRI -My Dear Moments-"], "names": ["アトリ", "ATRI"]}\n'
+                "严格要求：必须准确核对假名拼写，切勿把形近音近词混淆；"
+                "若它不是已知 Galgame 角色或不确定原名，返回 {\"works\": [], \"names\": []}。只输出合法 JSON。"
             )
             user_prompt = f"中文角色名/外号：{keyword}"
         elif scope == SCOPE_STUDIO:
             system_prompt = (
                 "你熟悉日本与中文 Galgame 制作会社/社团。用户输入中文社团名或昵称时，"
-                '请输出严格 JSON：{"names": ["社团日文原名", "英文名"], "works": []}。'
-                "若不认识，返回 {\"names\": [], \"works\": []}。只输出 JSON。"
+                '请输出严格 JSON：{"works": [], "names": ["社团日文原名", "英文名"]}。'
+                "若不认识，返回 {\"works\": [], \"names\": []}。只输出 JSON。"
             )
             user_prompt = f"制作会社名：{keyword}"
         else:
             system_prompt = (
                 "你熟悉 Galgame（视觉小说）作品译名与外号（如「罚抄」=Rewrite）。"
-                '请输出严格 JSON：{"names": ["作品日文原名", "英文/官方名"], "works": []}。'
-                "若不认识，返回 {\"names\": [], \"works\": []}。只输出 JSON。"
+                '请输出严格 JSON：{"works": [], "names": ["作品日文原名", "英文/官方名"]}。'
+                "若不认识，返回 {\"works\": [], \"names\": []}。只输出 JSON。"
             )
             user_prompt = f"作品名称/外号：{keyword}"
 
-        raw_reply = await self._call_astrbot_llm(event, system_prompt, user_prompt)
+        raw_reply = await self._call_astrbot_llm(
+            event,
+            system_prompt,
+            user_prompt,
+            timeout=_ALIAS_TIMEOUT_SECONDS,
+            purpose="别名解析",
+        )
         parsed_obj = _parse_json_object(raw_reply)
         if not parsed_obj:
             return [], []
@@ -352,7 +396,8 @@ class JimiGalgamePlugin(Star):
             else []
         )
         result = (names, works)
-        self._alias_cache.set(cache_key, result)
+        if names or works:
+            self._alias_cache.set(cache_key, result)
         return result
 
     async def _translate_result_if_needed(

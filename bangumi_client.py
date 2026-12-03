@@ -166,7 +166,7 @@ class BangumiClient:
 
     def _timeout(self) -> aiohttp.ClientTimeout:
         total = self._settings.request_timeout
-        return aiohttp.ClientTimeout(total=total, sock_connect=min(total, 6))
+        return aiohttp.ClientTimeout(total=total, sock_connect=min(total, 4))
 
     def _proxy(self) -> Optional[str]:
         return self._settings.proxy or None

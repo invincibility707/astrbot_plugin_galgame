@@ -237,19 +237,33 @@ class VndbClient:
                 "results": min(max(limit, 1), 20),
             },
         )
-        # 日系角色名在 VNDB 原名中常含姓氏与名字之间的空格（如「朝武 芳乃」）及日文汉字（如「常陸 茉子」）
+        # 日系角色名在 VNDB 原名中常含姓氏与名字之间的空格（如「朝武 芳乃」「桜小路 ルナ」）及日文汉字（如「常陸 茉子」）
         if not rows:
             variants: list[str] = []
             jp_hint = to_japanese_kanji_hint(trimmed)
             if jp_hint != trimmed:
                 variants.append(jp_hint)
-            if " " not in trimmed and len(trimmed) in (3, 4) and all(
-                "\u3040" <= ch <= "\u9fff" for ch in trimmed
-            ):
-                variants.append(f"{trimmed[:2]} {trimmed[2:]}")
-                if jp_hint != trimmed:
-                    variants.append(f"{jp_hint[:2]} {jp_hint[2:]}")
-            for variant in dict.fromkeys(variants):
+            if " " not in trimmed:
+                # 汉字姓氏 + 假名名字的边界拆词（如「桜小路ルナ」->「桜小路 ルナ」、「冬馬かずさ」->「冬馬 かずさ」）
+                for base_text in dict.fromkeys((trimmed, jp_hint)):
+                    for split_idx in range(1, len(base_text)):
+                        prev_ch = base_text[split_idx - 1]
+                        curr_ch = base_text[split_idx]
+                        if (
+                            0x4E00 <= ord(prev_ch) <= 0x9FFF
+                            and 0x3040 <= ord(curr_ch) <= 0x30FF
+                        ):
+                            variants.append(f"{base_text[:split_idx]} {base_text[split_idx:]}")
+                            break
+                if len(trimmed) in (3, 4, 5) and all(
+                    0x3005 == ord(ch) or 0x3040 <= ord(ch) <= 0x9FFF for ch in trimmed
+                ):
+                    split_points = (2, 3) if len(trimmed) == 5 else (2,)
+                    for sp in split_points:
+                        variants.append(f"{trimmed[:sp]} {trimmed[sp:]}")
+                        if jp_hint != trimmed:
+                            variants.append(f"{jp_hint[:sp]} {jp_hint[sp:]}")
+            for variant in dict.fromkeys(v for v in variants if v and v != trimmed):
                 rows = await self._post(
                     session,
                     "character",

@@ -156,9 +156,14 @@ from astrbot_plugin_galgame.aggregator import (  # noqa: E402
     _merge_work_chinese,
     _supplement_missing_characters,
 )
+from astrbot_plugin_galgame.baike_client import BaikeHint, BaikeHintClient, parse_baike_payload  # noqa: E402
 from astrbot_plugin_galgame.bangumi_client import BangumiClient  # noqa: E402
 from astrbot_plugin_galgame.cache import ImageCache, TTLCache  # noqa: E402
-from astrbot_plugin_galgame.main import JimiGalgamePlugin, _parse_json_object  # noqa: E402
+from astrbot_plugin_galgame.main import (  # noqa: E402
+    JimiGalgamePlugin,
+    _extract_llm_text,
+    _parse_json_object,
+)
 from astrbot_plugin_galgame.matching import fuzzy_score, parse_gal_command  # noqa: E402
 from astrbot_plugin_galgame.models import (  # noqa: E402
     MATCH_CHARACTER_PROFILE,
@@ -778,8 +783,9 @@ class TestPluginCommands(unittest.IsolatedAsyncioTestCase):
         agg = plugin.aggregator
         agg._get_session = AsyncMock(return_value=object())
 
-        # Bangumi 模拟国内超时
+        # Bangumi 模拟国内超时、百科返回空，验证 LLM 别名回退链路
         agg.bangumi.search_characters = AsyncMock(side_effect=SourceError("Bangumi timeout"))
+        agg.baike.resolve = AsyncMock(return_value=None)
 
         obscure_hit = VndbCharacterHit(
             char_id="c23603",
@@ -896,6 +902,7 @@ class TestPluginCommands(unittest.IsolatedAsyncioTestCase):
         agg = plugin.aggregator
         agg._get_session = AsyncMock(return_value=object())
         agg.bangumi.search_characters = AsyncMock(side_effect=SourceError("Bangumi timeout"))
+        agg.baike.resolve = AsyncMock(return_value=None)
         agg.vndb.search_characters = AsyncMock(
             return_value=[
                 VndbCharacterHit(
@@ -962,6 +969,605 @@ class TestPluginCommands(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("叢雨 あゆ", text)
 
         await plugin.terminate()
+
+    def test_baike_payload_parsing_and_domain_filtering(self):
+        # 1. 千恋*万花 丛雨（含 sup 脚注）
+        murasame = parse_baike_payload(
+            {
+                "title": "丛雨",
+                "desc": "《千恋*万花》中的角色",
+                "abstract": "丛雨，恋爱冒险游戏《千恋*万花》及其衍生作品中的角色。",
+                "card": [
+                    {"name": "中文名", "value": ["丛雨"]},
+                    {"name": "外文名", "value": ["ムラサメ"]},
+                    {"name": "别名", "value": ['幼刀<sup>2</sup><a name="ref_2"></a>、朝武丛雨']},
+                    {"name": "登场作品", "value": ["游戏《千恋*万花》及其衍生作品"]},
+                ],
+            },
+            SCOPE_CHARACTER,
+            "丛雨",
+        )
+        self.assertIsNotNone(murasame)
+        assert murasame is not None
+        self.assertIn("ムラサメ", murasame.alias_names)
+        self.assertIn("千恋*万花", murasame.work_hints)
+
+        # 2. 樱小路露娜（外文名含括号假名）与绫地宁宁（外文名含日文汉字与 sup）
+        luna = parse_baike_payload(
+            {
+                "title": "樱小路露娜",
+                "desc": "游戏《近月少女的礼仪》及其衍生作品的女主角",
+                "abstract": "恋爱冒险游戏《近月少女的礼仪》女主角之一。",
+                "card": [
+                    {"name": "中文名", "value": ["樱小路露娜"]},
+                    {"name": "外文名", "value": ["桜小路ルナ（さくらこうじるな）"]},
+                    {"name": "登场作品", "value": ["月に寄りそう乙女の作法（近月少女的礼仪）"]},
+                ],
+            },
+            SCOPE_CHARACTER,
+            "樱小路露娜",
+        )
+        self.assertIsNotNone(luna)
+        assert luna is not None
+        self.assertEqual(luna.alias_names[0], "桜小路ルナ")
+        self.assertIn("近月少女的礼仪", luna.work_hints)
+
+        nene = parse_baike_payload(
+            {
+                "title": "绫地宁宁",
+                "desc": "游戏《魔女的夜宴》中的女主角",
+                "abstract": "美少女游戏品牌Yuzu-Soft制作的《魔女的夜宴》中的女主角。",
+                "card": [
+                    {"name": "中文名", "value": ["绫地宁宁"]},
+                    {"name": "外文名", "value": ["日：綾地 寧々（あやち ねね）<sup>5</sup>", "罗马音：ayachi nene"]},
+                    {"name": "登场作品", "value": ["魔女的夜宴"]},
+                ],
+            },
+            SCOPE_CHARACTER,
+            "绫地宁宁",
+        )
+        self.assertIsNotNone(nene)
+        assert nene is not None
+        self.assertIn("綾地 寧々", nene.alias_names)
+        self.assertIn("ayachi nene", nene.alias_names)
+
+        # 3. 柚子社（社团模式）
+        yuzu = parse_baike_payload(
+            {
+                "title": "柚子社",
+                "desc": "日本游戏制作公司",
+                "abstract": "柚子社是日本一家美少女游戏制作公司。",
+                "card": [{"name": "外文名", "value": ["ゆずソフト", "Yuzu-Soft"]}],
+            },
+            SCOPE_STUDIO,
+            "柚子社",
+        )
+        self.assertIsNotNone(yuzu)
+        assert yuzu is not None
+        self.assertEqual(yuzu.alias_names[0], "ゆずソフト")
+
+        # 4. 严格过滤非 Galgame 条目（漫画、手游 MOBA、历史人物）
+        for bad_kw, bad_payload in (
+            (
+                "路飞",
+                {
+                    "title": "蒙奇·D·路飞",
+                    "desc": "日本漫画《航海王》及其衍生作品中的男主角",
+                    "abstract": "漫画《航海王》主角。",
+                    "card": [{"name": "外文名", "value": ["モンキー・D・ルフィ"]}],
+                },
+            ),
+            (
+                "露娜",
+                {
+                    "title": "露娜",
+                    "desc": "手游《王者荣耀》中的角色",
+                    "abstract": "王者荣耀中的战士法师英雄。",
+                    "card": [{"name": "登场作品", "value": ["王者荣耀"]}],
+                },
+            ),
+            (
+                "芳乃",
+                {
+                    "title": "芳乃",
+                    "desc": "漫画《猫神八百万》及其衍生作品中的角色",
+                    "abstract": "漫画角色。",
+                    "card": [{"name": "外文名", "value": ["よしの"]}],
+                },
+            ),
+            (
+                "宁宁",
+                {
+                    "title": "宁宁",
+                    "desc": "日本战国时代大名丰臣秀吉之妻",
+                    "abstract": "历史人物。",
+                    "card": [{"name": "别名", "value": ["北政所"]}],
+                },
+            ),
+        ):
+            self.assertIsNone(
+                parse_baike_payload(bad_payload, SCOPE_CHARACTER, bad_kw),
+                f"应过滤非 Galgame 词条：{bad_kw}",
+            )
+
+    async def test_murasame_when_bangumi_blocked_and_llm_429_uses_baike_bridge(self):
+        # 复现国内服务器：Bangumi 超时 + 免费模型 429 限流 -> 百科确定性桥接直出《千恋＊万花》丛雨且不触发 LLM
+        class _Fail429Context(Context):
+            async def get_current_chat_provider_id(self, umo=None):
+                return "free_provider"
+
+            async def llm_generate(self, chat_provider_id: str, prompt: str, system_prompt: str = ""):
+                self.llm_calls += 1
+                raise RuntimeError("Error code: 429 - Too many requests for this free model")
+
+        ctx = _Fail429Context()
+        plugin = JimiGalgamePlugin(ctx, {})
+        agg = plugin.aggregator
+        agg._get_session = AsyncMock(return_value=object())
+        agg.bangumi.search_characters = AsyncMock(side_effect=SourceError("Bangumi timeout"))
+        agg.baike.resolve = AsyncMock(
+            return_value=BaikeHint(
+                cn_name="丛雨",
+                alias_names=("ムラサメ",),
+                work_hints=("千恋*万花",),
+                description="丛雨，恋爱冒险游戏《千恋*万花》中的角色。",
+            )
+        )
+
+        obscure_hit = VndbCharacterHit(
+            char_id="c23603",
+            name="Murasame Ayu",
+            original_name="叢雨 あゆ",
+            aliases=(),
+            description="",
+            sex="女",
+            birthday="",
+            height="",
+            image_url="",
+            is_nsfw_image=False,
+            vns=({"id": "v3202", "title": "Miko x Mono", "votecount": 3, "role": "primary", "spoiler": 0},),
+        )
+        real_hit = VndbCharacterHit(
+            char_id="c44770",
+            name="Murasame",
+            original_name="ムラサメ",
+            aliases=(),
+            description="The caretaker of Murasamemaru.",
+            sex="女",
+            birthday="",
+            height="",
+            image_url="https://t.vndb.org/ch/murasame.jpg",
+            is_nsfw_image=False,
+            vns=(
+                {
+                    "id": "v19073",
+                    "title": "Senren * Banka",
+                    "alttitle": "千恋＊万花",
+                    "titles": [{"lang": "zh-Hans", "title": "千恋＊万花", "official": True}],
+                    "released": "2016-07-29",
+                    "votecount": 5566,
+                    "role": "primary",
+                    "spoiler": 0,
+                },
+            ),
+        )
+
+        async def _fake_vndb(session, keyword, limit=8):
+            return [real_hit] if keyword == "ムラサメ" else [obscure_hit]
+
+        agg.vndb.search_characters = _fake_vndb
+        agg.vndb.get_character_profile = AsyncMock(
+            return_value=CharacterProfile(
+                name="ムラサメ",
+                original_name="Murasame",
+                cv="佐藤 みかん",
+                gender="女",
+                description="The caretaker of Murasamemaru.",
+                image_url="https://t.vndb.org/ch/murasame.jpg",
+                appearances=(
+                    CharacterAppearance(
+                        title="千恋＊万花",
+                        original_title="千恋＊万花",
+                        release_date="2016-07-29",
+                        role="主要角色",
+                    ),
+                ),
+                sources=("VNDB",),
+                source_urls=(("VNDB", "https://vndb.org/c44770"),),
+            )
+        )
+        agg.ymgal.search_games = AsyncMock(
+            return_value=[
+                YmgalSearchHit(
+                    gid=22222,
+                    name="千恋＊万花",
+                    chinese_name="千恋万花",
+                    org_id=10,
+                    org_name="柚子社",
+                    release_date="2016-07-29",
+                    main_img="",
+                    score="",
+                )
+            ]
+        )
+        agg.ymgal.get_game_raw = AsyncMock(
+            return_value={
+                "game": {"gid": 22222, "name": "千恋＊万花", "chineseName": "千恋万花"},
+                "cidMapping": {"9001": {"cid": 9001, "name": "ムラサメ", "mainImg": "https://store.ymgal.games/m.jpg"}},
+            }
+        )
+        agg.ymgal.get_character_raw = AsyncMock(
+            return_value={
+                "cid": 9001,
+                "name": "ムラサメ",
+                "chineseName": "丛雨",
+                "introduction": "寄宿于神刀丛雨丸中的少女。",
+                "mainImg": "https://store.ymgal.games/m.jpg",
+                "gender": 2,
+            }
+        )
+        agg.download_image = AsyncMock(return_value=b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+
+        ev = AstrMessageEvent("/gal角色 丛雨", platform="aiocqhttp")
+        replies = [r async for r in plugin.gal_character(ev)]
+        self.assertEqual(len(replies), 1)
+        text = replies[0][1][0].text
+        self.assertIn("【角色】丛雨", text)
+        self.assertIn("《千恋＊万花》", text)
+        self.assertIn("寄宿于神刀丛雨丸中的少女", text)
+        # 百科已确定性命中且月幕已补齐中文简介，完全不消耗 LLM 额度
+        self.assertEqual(ctx.llm_calls, 0)
+
+        await plugin.terminate()
+
+    async def test_llm_hallucination_murasaki_rejected_and_falls_back_to_ymgal_murasame(self):
+        # 精确复现诊断日志 12:58:07 故障：小模型把「丛雨」幻觉成「ムラサキ」（多娜多娜·村崎）
+        class _HallucinatingContext(Context):
+            async def get_current_chat_provider_id(self, umo=None):
+                return "weak_free_model"
+
+            async def llm_generate(self, chat_provider_id: str, prompt: str, system_prompt: str = ""):
+                self.llm_calls += 1
+                return types.SimpleNamespace(
+                    completion_text=json.dumps(
+                        {"works": ["千恋＊万花"], "names": ["ムラサキ", "Murasaki"]},
+                        ensure_ascii=False,
+                    )
+                )
+
+        plugin = JimiGalgamePlugin(_HallucinatingContext(), {})
+        agg = plugin.aggregator
+        agg._get_session = AsyncMock(return_value=object())
+        agg.bangumi.search_characters = AsyncMock(side_effect=SourceError("Bangumi timeout"))
+        agg.baike.resolve = AsyncMock(return_value=None)
+
+        murasaki_hit = VndbCharacterHit(
+            char_id="c92320",
+            name="Murasaki",
+            original_name="ムラサキ",
+            aliases=("村崎",),
+            description="A scheming member of Halftone.",
+            sex="男",
+            birthday="",
+            height="",
+            image_url="",
+            is_nsfw_image=False,
+            vns=(
+                {
+                    "id": "v27519",
+                    "title": "doHna:doHna -Issho ni Warui Koto o Shiyou-",
+                    "alttitle": "ドーナドーナ いっしょにわるいことをしよう",
+                    "votecount": 2792,
+                    "role": "primary",
+                    "spoiler": 0,
+                },
+            ),
+        )
+
+        async def _fake_vndb(session, keyword, limit=8):
+            if keyword in ("ムラサキ", "Murasaki"):
+                return [murasaki_hit]
+            return []
+
+        agg.vndb.search_characters = _fake_vndb
+        agg.ymgal.search_games = AsyncMock(
+            return_value=[
+                YmgalSearchHit(
+                    gid=22222,
+                    name="千恋＊万花",
+                    chinese_name="千恋万花",
+                    org_id=10,
+                    org_name="柚子社",
+                    release_date="2016-07-29",
+                    main_img="",
+                    score="",
+                )
+            ]
+        )
+        agg.ymgal.get_game_raw = AsyncMock(
+            return_value={
+                "game": {
+                    "gid": 22222,
+                    "name": "千恋＊万花",
+                    "chineseName": "千恋万花",
+                    "releaseDate": "2016-07-29",
+                    "characters": [{"cid": 9001, "cvId": 8001, "characterPosition": 2}],
+                },
+                "cidMapping": {"9001": {"cid": 9001, "name": "ムラサメ", "mainImg": "https://store.ymgal.games/m.jpg"}},
+                "pidMapping": {"8001": {"pid": 8001, "name": "佐藤みかん"}},
+            }
+        )
+        agg.ymgal.get_character_raw = AsyncMock(
+            return_value={
+                "cid": 9001,
+                "name": "ムラサメ",
+                "chineseName": "丛雨",
+                "introduction": "寄宿在丛雨丸中的少女。",
+                "mainImg": "https://store.ymgal.games/m.jpg",
+                "gender": 2,
+            }
+        )
+        agg.download_image = AsyncMock(return_value=b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+
+        ev = AstrMessageEvent("/gal角色 丛雨", platform="aiocqhttp")
+        replies = [r async for r in plugin.gal_character(ev)]
+        self.assertEqual(len(replies), 1)
+        text = replies[0][1][0].text
+        self.assertIn("【角色】丛雨", text)
+        self.assertNotIn("村崎", text)
+        self.assertNotIn("多娜多娜", text)
+
+        await plugin.terminate()
+
+    async def test_llm_hallucination_without_works_rejected_by_ymgal_cn_crosscheck(self):
+        # 即使 LLM 未给作品线索且幻觉出「ムラサキ」，月幕回填中文名「村崎」与查询「丛雨」不符也必须拒绝
+        class _BadLlmContext(Context):
+            async def get_current_chat_provider_id(self, umo=None):
+                return "weak_free_model"
+
+            async def llm_generate(self, chat_provider_id: str, prompt: str, system_prompt: str = ""):
+                return types.SimpleNamespace(
+                    completion_text=json.dumps({"works": [], "names": ["ムラサキ"]}, ensure_ascii=False)
+                )
+
+        plugin = JimiGalgamePlugin(_BadLlmContext(), {})
+        agg = plugin.aggregator
+        agg._get_session = AsyncMock(return_value=object())
+        agg.bangumi.search_characters = AsyncMock(side_effect=SourceError("Bangumi timeout"))
+        agg.baike.resolve = AsyncMock(return_value=None)
+
+        murasaki_hit = VndbCharacterHit(
+            char_id="c92320",
+            name="Murasaki",
+            original_name="ムラサキ",
+            aliases=("村崎",),
+            description="",
+            sex="男",
+            birthday="",
+            height="",
+            image_url="",
+            is_nsfw_image=False,
+            vns=(
+                {
+                    "id": "v27519",
+                    "title": "doHna:doHna",
+                    "alttitle": "ドーナドーナ",
+                    "votecount": 2792,
+                    "role": "primary",
+                    "spoiler": 0,
+                },
+            ),
+        )
+
+        async def _fake_vndb(session, keyword, limit=8):
+            return [murasaki_hit] if keyword == "ムラサキ" else []
+
+        agg.vndb.search_characters = _fake_vndb
+        agg.vndb.get_character_profile = AsyncMock(
+            return_value=CharacterProfile(
+                name="ムラサキ",
+                original_name="Murasaki",
+                appearances=(
+                    CharacterAppearance(
+                        title="多娜多娜 一起干坏事吧",
+                        original_title="ドーナドーナ",
+                        role="主要角色",
+                    ),
+                ),
+                sources=("VNDB",),
+                source_urls=(("VNDB", "https://vndb.org/c92320"),),
+            )
+        )
+
+        async def _fake_ym_games(session, keyword, limit=5):
+            if "ドーナ" in keyword or "多娜" in keyword:
+                return [
+                    YmgalSearchHit(
+                        gid=62661,
+                        name="ドーナドーナ",
+                        chinese_name="多娜多娜 一起干坏事吧",
+                        org_id=1,
+                        org_name="AliceSoft",
+                        release_date="2020-11-27",
+                        main_img="",
+                        score="",
+                    )
+                ]
+            return []
+
+        agg.ymgal.search_games = _fake_ym_games
+        agg.ymgal.get_game_raw = AsyncMock(
+            return_value={
+                "game": {"gid": 62661, "name": "ドーナドーナ", "chineseName": "多娜多娜 一起干坏事吧"},
+                "cidMapping": {"62661": {"cid": 62661, "name": "ムラサキ"}},
+            }
+        )
+        agg.ymgal.get_character_raw = AsyncMock(
+            return_value={"cid": 62661, "name": "ムラサキ", "chineseName": "村崎", "introduction": "擅长陷害别人。"}
+        )
+
+        ev = AstrMessageEvent("/gal角色 丛雨", platform="aiocqhttp")
+        replies = [r async for r in plugin.gal_character(ev)]
+        self.assertEqual(len(replies), 1)
+        # 幻觉候选「村崎」被交叉校验拒绝，绝不返回错误角色
+        self.assertIn("未找到与「丛雨」匹配的 Galgame 角色", replies[0][1])
+
+        await plugin.terminate()
+
+    async def test_llm_429_does_not_double_call_legacy_text_chat(self):
+        legacy_calls = 0
+
+        class _LegacyProv:
+            async def text_chat(self, prompt: str, system_prompt: str = ""):
+                nonlocal legacy_calls
+                legacy_calls += 1
+                return types.SimpleNamespace(completion_text="{}")
+
+        class _V4RateLimitContext(Context):
+            async def get_current_chat_provider_id(self, umo=None):
+                return "free_provider"
+
+            async def llm_generate(self, chat_provider_id: str, prompt: str, system_prompt: str = ""):
+                self.llm_calls += 1
+                raise RuntimeError("Error code: 429 - Too many requests for this free model")
+
+            async def get_using_provider_async(self, umo=None):
+                return _LegacyProv()
+
+        ctx = _V4RateLimitContext()
+        plugin = JimiGalgamePlugin(ctx, {})
+        ev = AstrMessageEvent("/gal角色 丛雨", platform="aiocqhttp")
+        out = await plugin._call_astrbot_llm(ev, "sys", "usr", purpose="别名解析")
+        self.assertEqual(out, "")
+        self.assertEqual(ctx.llm_calls, 1)
+        self.assertEqual(legacy_calls, 0)
+        await plugin.terminate()
+
+    def test_parse_json_and_extract_text_edge_cases(self):
+        raw = '<think>尝试推断 {bad json} 看看</think>\n结果如下：{"works": ["千恋＊万花"], "names": ["ムラサメ"]}'
+        self.assertEqual(
+            _parse_json_object(raw),
+            {"works": ["千恋＊万花"], "names": ["ムラサメ"]},
+        )
+
+        class _ChainResp:
+            completion_text = ""
+
+            class _Chain:
+                def get_plain_text(self):
+                    return '{"names": ["アトリ"]}'
+
+            result_chain = _Chain()
+
+        self.assertEqual(_extract_llm_text(_ChainResp()), '{"names": ["アトリ"]}')
+
+    async def test_vndb_search_characters_kanji_kana_boundary_split(self):
+        client = VndbClient(Settings())
+        queried: list[str] = []
+
+        async def _fake_post(session, endpoint, body):
+            kw = body["filters"][2]
+            queried.append(kw)
+            if kw == "桜小路 ルナ":
+                return [
+                    {
+                        "id": "c16244",
+                        "name": "Sakurakouji Luna",
+                        "original": "桜小路 ルナ",
+                        "aliases": [],
+                        "description": "",
+                        "sex": ["f"],
+                        "vns": [{"id": "v10680", "title": "Tsuki ni Yorisou Otome no Sahou", "votecount": 2000}],
+                    }
+                ]
+            return []
+
+        client._post = _fake_post
+        hits = await client.search_characters(object(), "桜小路ルナ", limit=5)
+        self.assertIn("桜小路 ルナ", queried)
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0].char_id, "c16244")
+
+    async def test_degraded_fallback_not_cached_when_primary_source_failed(self):
+        agg = GalgameAggregator(Settings())
+        agg._get_session = AsyncMock(return_value=object())
+        agg.bangumi.search_characters = AsyncMock(side_effect=SourceError("Bangumi timeout"))
+        agg.baike.resolve = AsyncMock(return_value=None)
+        agg.ymgal.search_games = AsyncMock(return_value=[])
+        agg.vndb.search_characters = AsyncMock(
+            return_value=[
+                VndbCharacterHit(
+                    char_id="c23603",
+                    name="Murasame Ayu",
+                    original_name="叢雨 あゆ",
+                    aliases=(),
+                    description="",
+                    sex="女",
+                    birthday="",
+                    height="",
+                    image_url="",
+                    is_nsfw_image=False,
+                    vns=({"id": "v3202", "title": "Miko x Mono", "votecount": 3, "role": "primary", "spoiler": 0},),
+                )
+            ]
+        )
+        agg.vndb.get_character_profile = AsyncMock(
+            return_value=CharacterProfile(
+                name="叢雨 あゆ",
+                appearances=(CharacterAppearance(title="Miko x Mono", role="主要角色"),),
+                sources=("VNDB",),
+            )
+        )
+        res = await agg.lookup(parse_gal_command("角色 丛雨"))
+        self.assertIsNotNone(res)
+        # 上游 Bangumi 失败且仅命中 3 票前缀弱匹配，不能污染长缓存
+        self.assertIsNone(agg._query_cache.get(agg._cache_key(parse_gal_command("角色 丛雨"))))
+        await agg.close()
+
+    async def test_baike_client_retries_on_transient_errno(self):
+        responses = [
+            {"errno": 2},
+            {
+                "title": "丛雨",
+                "desc": "《千恋*万花》中的角色",
+                "abstract": "丛雨，恋爱冒险游戏《千恋*万花》中的角色。",
+                "card": [
+                    {"name": "中文名", "value": ["丛雨"]},
+                    {"name": "外文名", "value": ["ムラサメ"]},
+                    {"name": "登场作品", "value": ["游戏《千恋*万花》及其衍生作品"]},
+                ],
+            },
+        ]
+        calls = 0
+
+        class _FakeResp:
+            status = 200
+
+            def __init__(self, payload):
+                self._payload = payload
+
+            async def json(self, content_type=None):
+                return self._payload
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+        class _FakeSession:
+            def get(self, *args, **kwargs):
+                nonlocal calls
+                calls += 1
+                return _FakeResp(responses.pop(0))
+
+        client = BaikeHintClient(Settings())
+        hint = await client.resolve(_FakeSession(), SCOPE_CHARACTER, "丛雨")
+        self.assertEqual(calls, 2)
+        self.assertIsNotNone(hint)
+        assert hint is not None
+        self.assertEqual(hint.alias_names, ("ムラサメ",))
+        self.assertEqual(hint.work_hints, ("千恋*万花",))
 
 
 if __name__ == "__main__":
