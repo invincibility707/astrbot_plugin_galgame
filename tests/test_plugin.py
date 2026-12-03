@@ -184,8 +184,8 @@ from astrbot_plugin_galgame.text_utils import (  # noqa: E402
     normalize_for_match,
     truncate_text,
 )
-from astrbot_plugin_galgame.vndb_client import VndbClient  # noqa: E402
-from astrbot_plugin_galgame.ymgal_client import YmgalClient  # noqa: E402
+from astrbot_plugin_galgame.vndb_client import VndbCharacterHit, VndbClient  # noqa: E402
+from astrbot_plugin_galgame.ymgal_client import YmgalClient, YmgalSearchHit  # noqa: E402
 
 
 class TestTextAndMatching(unittest.TestCase):
@@ -758,6 +758,210 @@ class TestPluginCommands(unittest.IsolatedAsyncioTestCase):
             pinned_character_id=None,
         )
         self.assertEqual([c.name for c in bgm_chars], ["有地将臣", "朝武芳乃", "常陆茉子"])
+
+    async def test_murasame_when_bangumi_blocked_uses_llm_alias_and_ymgal(self):
+        # 复现国内服务器场景：Bangumi 超时，VNDB 仅凭「叢雨」返回冷门 3 票角色 c23603
+        llm_replies = [
+            json.dumps({"names": ["ムラサメ", "Murasame"], "works": ["千恋＊万花"]}, ensure_ascii=False),
+        ]
+
+        class _SeqContext(Context):
+            async def get_current_chat_provider_id(self, umo=None):
+                return "mock_provider"
+
+            async def llm_generate(self, chat_provider_id: str, prompt: str, system_prompt: str = ""):
+                self.llm_calls += 1
+                reply = llm_replies.pop(0) if llm_replies else "{}"
+                return types.SimpleNamespace(completion_text=reply)
+
+        plugin = JimiGalgamePlugin(_SeqContext(), {})
+        agg = plugin.aggregator
+        agg._get_session = AsyncMock(return_value=object())
+
+        # Bangumi 模拟国内超时
+        agg.bangumi.search_characters = AsyncMock(side_effect=SourceError("Bangumi timeout"))
+
+        obscure_hit = VndbCharacterHit(
+            char_id="c23603",
+            name="Murasame Ayu",
+            original_name="叢雨 あゆ",
+            aliases=(),
+            description="",
+            sex="女",
+            birthday="",
+            height="",
+            image_url="",
+            is_nsfw_image=False,
+            vns=({"id": "v3202", "title": "Miko x Mono", "alttitle": "みこ×もの", "votecount": 3, "role": "primary", "spoiler": 0},),
+        )
+        real_hit = VndbCharacterHit(
+            char_id="c44770",
+            name="Murasame",
+            original_name="ムラサメ",
+            aliases=(),
+            description="The caretaker of the divine blade Murasamemaru.",
+            sex="女",
+            birthday="",
+            height="",
+            image_url="https://t.vndb.org/ch/murasame.jpg",
+            is_nsfw_image=False,
+            vns=(
+                {
+                    "id": "v19073",
+                    "title": "Senren * Banka",
+                    "alttitle": "千恋＊万花",
+                    "titles": [{"lang": "zh-Hans", "title": "千恋＊万花", "official": True, "main": False}],
+                    "released": "2016-07-29",
+                    "rating": 76.4,
+                    "votecount": 5566,
+                    "role": "primary",
+                    "spoiler": 0,
+                },
+            ),
+        )
+
+        async def _fake_vndb_search(session, keyword, limit=8):
+            if keyword in ("ムラサメ", "Murasame"):
+                return [real_hit]
+            return [obscure_hit]
+
+        agg.vndb.search_characters = _fake_vndb_search
+        agg.vndb.get_character_profile = AsyncMock(
+            return_value=CharacterProfile(
+                name="ムラサメ",
+                original_name="Murasame",
+                cv="佐藤 みかん",
+                gender="女",
+                description="The caretaker of the divine blade Murasamemaru.",
+                image_url="https://t.vndb.org/ch/murasame.jpg",
+                appearances=(
+                    CharacterAppearance(
+                        title="千恋＊万花",
+                        original_title="千恋＊万花",
+                        release_date="2016-07-29",
+                        role="主要角色",
+                    ),
+                ),
+                sources=("VNDB",),
+                source_urls=(("VNDB", "https://vndb.org/c44770"),),
+            )
+        )
+        # 月幕可用，补齐原生中文名与中文介绍
+        agg.ymgal.search_games = AsyncMock(
+            return_value=[
+                YmgalSearchHit(
+                    gid=22222,
+                    name="千恋＊万花",
+                    chinese_name="千恋万花",
+                    org_id=10,
+                    org_name="柚子社",
+                    release_date="2016-07-29",
+                    main_img="",
+                    score="",
+                )
+            ]
+        )
+        agg.ymgal.get_game_raw = AsyncMock(
+            return_value={
+                "game": {"gid": 22222, "name": "千恋＊万花", "chineseName": "千恋万花"},
+                "cidMapping": {"9001": {"cid": 9001, "name": "ムラサメ", "mainImg": "https://store.ymgal.games/m.jpg"}},
+            }
+        )
+        agg.ymgal.get_character_raw = AsyncMock(
+            return_value={
+                "cid": 9001,
+                "name": "ムラサメ",
+                "chineseName": "丛雨",
+                "introduction": "栖身在神刀丛雨丸中的幼刀少女。",
+                "mainImg": "https://store.ymgal.games/m.jpg",
+                "gender": 2,
+            }
+        )
+        agg.download_image = AsyncMock(return_value=b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+
+        ev = AstrMessageEvent("/gal角色 丛雨", platform="aiocqhttp")
+        replies = [r async for r in plugin.gal_character(ev)]
+        self.assertEqual(len(replies), 1)
+        text = replies[0][1][0].text
+        self.assertIn("【角色】丛雨", text)
+        self.assertIn("《千恋＊万花》", text)
+        self.assertIn("栖身在神刀丛雨丸中的幼刀少女", text)
+        self.assertNotIn("叢雨 あゆ", text)
+
+        await plugin.terminate()
+
+    async def test_murasame_without_llm_falls_back_to_ymgal_character_search(self):
+        # 复现无大模型 + Bangumi 超时场景：自动通过月幕倒排检索找到千恋万花的丛雨
+        plugin = JimiGalgamePlugin(Context(), {"source": {"enable_llm_translate": False}})
+        agg = plugin.aggregator
+        agg._get_session = AsyncMock(return_value=object())
+        agg.bangumi.search_characters = AsyncMock(side_effect=SourceError("Bangumi timeout"))
+        agg.vndb.search_characters = AsyncMock(
+            return_value=[
+                VndbCharacterHit(
+                    char_id="c23603",
+                    name="Murasame Ayu",
+                    original_name="叢雨 あゆ",
+                    aliases=(),
+                    description="",
+                    sex="女",
+                    birthday="",
+                    height="",
+                    image_url="",
+                    is_nsfw_image=False,
+                    vns=({"id": "v3202", "title": "Miko x Mono", "votecount": 3, "role": "primary", "spoiler": 0},),
+                )
+            ]
+        )
+        agg.ymgal.search_games = AsyncMock(
+            return_value=[
+                YmgalSearchHit(
+                    gid=22222,
+                    name="千恋＊万花",
+                    chinese_name="千恋万花",
+                    org_id=10,
+                    org_name="柚子社",
+                    release_date="2016-07-29",
+                    main_img="",
+                    score="",
+                )
+            ]
+        )
+        agg.ymgal.get_game_raw = AsyncMock(
+            return_value={
+                "game": {
+                    "gid": 22222,
+                    "name": "千恋＊万花",
+                    "chineseName": "千恋万花",
+                    "releaseDate": "2016-07-29",
+                    "characters": [{"cid": 9001, "cvId": 8001, "characterPosition": 2}],
+                },
+                "cidMapping": {"9001": {"cid": 9001, "name": "ムラサメ", "mainImg": "https://store.ymgal.games/m.jpg"}},
+                "pidMapping": {"8001": {"pid": 8001, "name": "佐藤みかん"}},
+            }
+        )
+        agg.ymgal.get_character_raw = AsyncMock(
+            return_value={
+                "cid": 9001,
+                "name": "ムラサメ",
+                "chineseName": "丛雨",
+                "introduction": "神刀丛雨丸的管理者。",
+                "mainImg": "https://store.ymgal.games/m.jpg",
+                "gender": 2,
+            }
+        )
+        agg.download_image = AsyncMock(return_value=b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+
+        ev = AstrMessageEvent("/gal角色 丛雨", platform="aiocqhttp")
+        replies = [r async for r in plugin.gal_character(ev)]
+        self.assertEqual(len(replies), 1)
+        text = replies[0][1][0].text
+        self.assertIn("【角色】丛雨", text)
+        self.assertIn("《千恋万花》", text)
+        self.assertIn("配音：佐藤みかん", text)
+        self.assertNotIn("叢雨 あゆ", text)
+
+        await plugin.terminate()
 
 
 if __name__ == "__main__":

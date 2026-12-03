@@ -38,7 +38,8 @@ class YmgalClient:
         self._token_lock = asyncio.Lock()
 
     def _timeout(self) -> aiohttp.ClientTimeout:
-        return aiohttp.ClientTimeout(total=self._settings.request_timeout)
+        total = self._settings.request_timeout
+        return aiohttp.ClientTimeout(total=total, sock_connect=min(total, 6))
 
     def _proxy(self) -> Optional[str]:
         return self._settings.proxy or None

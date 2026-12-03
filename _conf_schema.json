@@ -22,6 +22,12 @@
         "default": "",
         "hint": "选填。留空时 Bangumi 仅返回全年龄条目；填写个人 Access Token 可解锁 Bangumi 上的 R18/NSFW Galgame 条目。"
       },
+      "bangumi_api_base": {
+        "description": "Bangumi API 地址（选填）",
+        "type": "string",
+        "default": "https://api.bgm.tv/v0",
+        "hint": "默认为官方地址 https://api.bgm.tv/v0。若国内服务器无法直连 Bangumi，可填写反代地址或在下方配置 HTTP 代理。"
+      },
       "ymgal_client_id": {
         "description": "月幕 Galgame Client ID",
         "type": "string",
@@ -47,10 +53,10 @@
         "hint": "单个上游 API 或图片请求的超时秒数，可设为 5–60。"
       },
       "enable_llm_translate": {
-        "description": "英文/日文简介自动调用大模型翻译",
+        "description": "启用大模型辅助（翻译与中文别名识别）",
         "type": "bool",
         "default": true,
-        "hint": "当仅获取到英文或日文简介/角色介绍/会社介绍（如 VNDB 兜底）时，自动调用 AstrBot 当前大模型翻译为简体中文；翻译失败时自动回退原文。"
+        "hint": "开启后自动调用 AstrBot 当前大模型：① 将仅获取到的英文/日文简介翻译为简体中文；② 当 Bangumi 不可用或中文角色名/外号（如「丛雨」「幼刀」）仅命中冷门结果时，自动联想日文原名并回查真实数据库校验。"
       }
     }
   },

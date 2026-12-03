@@ -42,6 +42,7 @@ class Settings:
     # 数据源与网络
     source_strategy: str = "auto"
     bangumi_access_token: str = ""
+    bangumi_api_base: str = "https://api.bgm.tv/v0"
     ymgal_client_id: str = "ymgal"
     ymgal_client_secret: str = "luna0327"
     proxy: str = ""
@@ -97,6 +98,9 @@ class Settings:
                 source, "strategy", defaults.source_strategy, SOURCE_STRATEGIES
             ),
             bangumi_access_token=_text(source, "bangumi_access_token"),
+            bangumi_api_base=_text(
+                source, "bangumi_api_base", defaults.bangumi_api_base
+            ),
             ymgal_client_id=_text(
                 source, "ymgal_client_id", defaults.ymgal_client_id
             ),

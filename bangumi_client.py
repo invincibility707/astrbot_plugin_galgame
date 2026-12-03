@@ -165,7 +165,8 @@ class BangumiClient:
         self._settings = settings
 
     def _timeout(self) -> aiohttp.ClientTimeout:
-        return aiohttp.ClientTimeout(total=self._settings.request_timeout)
+        total = self._settings.request_timeout
+        return aiohttp.ClientTimeout(total=total, sock_connect=min(total, 6))
 
     def _proxy(self) -> Optional[str]:
         return self._settings.proxy or None
@@ -188,7 +189,8 @@ class BangumiClient:
         params: Optional[dict[str, Any]] = None,
         json_body: Optional[dict[str, Any]] = None,
     ) -> Any:
-        url = f"{BGM_BASE}{path}"
+        base = self._settings.bangumi_api_base.rstrip("/")
+        url = f"{base}{path}"
         headers = self._headers()
         if json_body is not None:
             headers["Content-Type"] = "application/json"

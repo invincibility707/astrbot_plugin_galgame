@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, replace
 from time import monotonic
-from typing import Any, Optional
+from typing import Any, Awaitable, Callable, Optional
 
 import aiohttp
 
@@ -27,6 +27,7 @@ from .models import (
     SCOPE_CHARACTER,
     SCOPE_STUDIO,
     SCOPE_WORK,
+    CharacterAppearance,
     CharacterProfile,
     GalgameCharacter,
     GalgameWork,
@@ -47,8 +48,11 @@ from .vndb_client import (
     VndbClient,
     VndbProducerHit,
     VndbVnHit,
+    _pick_titles,
 )
-from .ymgal_client import YmgalClient, YmgalSearchHit
+from .ymgal_client import YMGAL_BASE, YMGAL_SOURCE_NAME, YmgalClient, YmgalSearchHit
+
+AliasResolver = Callable[[str, str], Awaitable[tuple[list[str], list[str]]]]
 
 _COOLDOWN_SECONDS = 180.0
 _MIN_MATCH_SCORE = 0.42
@@ -277,7 +281,12 @@ class GalgameAggregator:
             )
         )
 
-    async def lookup(self, parsed: ParsedQuery) -> Optional[LookupResult]:
+    async def lookup(
+        self,
+        parsed: ParsedQuery,
+        *,
+        alias_resolver: Optional[AliasResolver] = None,
+    ) -> Optional[LookupResult]:
         keyword = parsed.keyword.strip()
         if not keyword:
             return None
@@ -355,6 +364,14 @@ class GalgameAggregator:
                 self._mark_ok(src)
                 candidates.extend(outcome)
 
+        # 当中文查询未命中高置信度热门候选（例如国内服务器 Bangumi 超时，VNDB 对片假名角色「丛雨/ムラサメ」无法直搜中文名），
+        # 触发大模型原名/别名联想并回查真实数据库校验，同时在月幕可用时补充反向角色检索。
+        if self._needs_alias_expansion(parsed.scope, keyword, candidates):
+            expanded = await self._expand_candidates(
+                session, parsed.scope, keyword, sources, alias_resolver
+            )
+            candidates.extend(expanded)
+
         if not candidates:
             if errors and len(errors) == len(tasks):
                 detail = "；".join(f"{src}: {err}" for src, err in errors)
@@ -374,6 +391,240 @@ class GalgameAggregator:
         if result is not None:
             self._query_cache.set(cache_key, result)
         return result
+
+    @staticmethod
+    def _needs_alias_expansion(
+        scope: str, keyword: str, candidates: list[_Candidate]
+    ) -> bool:
+        if not has_chinese_chars(keyword):
+            return False
+        scoped = (
+            candidates
+            if scope == SCOPE_AUTO
+            else [c for c in candidates if c.dimension == scope]
+        )
+        if not scoped:
+            return True
+        if scope == SCOPE_CHARACTER:
+            best = max(scoped, key=lambda c: (round(c.score, 4), c.popularity))
+            # 非精确命中（如前缀误命中「叢雨 あゆ」）或极冷门条目（评分/收藏 < 30）时触发原名联想校验
+            return best.score < 0.99 or best.popularity < 30.0
+        best = max(scoped, key=lambda c: (round(c.score, 4), c.popularity))
+        return best.score < 0.78
+
+    async def _expand_candidates(
+        self,
+        session: aiohttp.ClientSession,
+        scope: str,
+        keyword: str,
+        sources: tuple[str, ...],
+        alias_resolver: Optional[AliasResolver],
+    ) -> list[_Candidate]:
+        extra_candidates: list[_Candidate] = []
+        norm_kw = normalize_for_match(keyword)
+        alias_names: list[str] = []
+        work_hints: list[str] = []
+
+        if alias_resolver is not None:
+            try:
+                alias_names, work_hints = await alias_resolver(scope, keyword)
+            except Exception:
+                alias_names, work_hints = [], []
+
+        clean_aliases = [
+            a.strip()
+            for a in dict.fromkeys(alias_names)
+            if a and a.strip() and normalize_for_match(a) != norm_kw
+        ][:3]
+        clean_works = [w.strip() for w in dict.fromkeys(work_hints) if w and w.strip()][:2]
+
+        if clean_aliases and "vndb" in sources and not self._in_cooldown("vndb"):
+            for alias in clean_aliases:
+                try:
+                    if scope == SCOPE_CHARACTER:
+                        hits = await self.vndb.search_characters(session, alias, limit=8)
+                        for hit in hits:
+                            if not hit.vns:
+                                continue
+                            sim = fuzzy_score(alias, (hit.original_name, hit.name, *hit.aliases))
+                            if sim < 0.78:
+                                continue
+                            work_boost = 0.0
+                            if clean_works:
+                                for vn in hit.vns:
+                                    t_pref, t_orig, t_aliases = _pick_titles(vn)
+                                    all_vn_names = (t_pref, t_orig, *t_aliases)
+                                    if any(
+                                        fuzzy_score(wh, all_vn_names) >= 0.80
+                                        for wh in clean_works
+                                    ):
+                                        work_boost = 0.03
+                                        break
+                            max_votes = max(
+                                (int(v.get("votecount") or 0) for v in hit.vns), default=0
+                            )
+                            extra_candidates.append(
+                                _Candidate(
+                                    dimension=SCOPE_CHARACTER,
+                                    source="vndb",
+                                    score=min(1.0, sim + work_boost),
+                                    popularity=float(max_votes),
+                                    payload=hit,
+                                    matched_label=hit.original_name or hit.name,
+                                )
+                            )
+                    elif scope == SCOPE_WORK:
+                        hits_vn = await self.vndb.search_vns(session, alias, limit=5)
+                        for hit_vn in hits_vn:
+                            sim = fuzzy_score(
+                                alias, (hit_vn.title, hit_vn.original_title, *hit_vn.aliases)
+                            )
+                            if sim >= 0.78:
+                                extra_candidates.append(
+                                    _Candidate(
+                                        dimension=SCOPE_WORK,
+                                        source="vndb",
+                                        score=sim,
+                                        popularity=float(hit_vn.vote_count),
+                                        payload=hit_vn,
+                                        matched_label=hit_vn.title,
+                                    )
+                                )
+                    elif scope == SCOPE_STUDIO:
+                        hits_p = await self.vndb.search_producers(session, alias, limit=5)
+                        for idx, hit_p in enumerate(hits_p):
+                            sim = fuzzy_score(
+                                alias, (hit_p.name, hit_p.original_name, *hit_p.aliases)
+                            )
+                            if sim >= 0.78:
+                                extra_candidates.append(
+                                    _Candidate(
+                                        dimension=SCOPE_STUDIO,
+                                        source="vndb",
+                                        score=sim,
+                                        popularity=200.0 - idx * 20.0,
+                                        payload=hit_p,
+                                        matched_label=hit_p.original_name or hit_p.name,
+                                    )
+                                )
+                except SourceError:
+                    self._mark_failed("vndb")
+                    break
+
+        # 若仍无高置信度角色命中且月幕可用，利用月幕倒排索引通过作品线索或关键词反向定位角色
+        if (
+            scope == SCOPE_CHARACTER
+            and "ymgal" in sources
+            and not self._in_cooldown("ymgal")
+            and not any(c.score >= 0.99 and c.popularity >= 30.0 for c in extra_candidates)
+        ):
+            ym_query_terms = clean_works[:1] if clean_works else [keyword]
+            match_targets = (keyword, *clean_aliases)
+            ym_cands = await self._search_ymgal_character_candidates(
+                session, ym_query_terms[0], match_targets
+            )
+            extra_candidates.extend(ym_cands)
+
+        return extra_candidates
+
+    async def _search_ymgal_character_candidates(
+        self,
+        session: aiohttp.ClientSession,
+        game_query: str,
+        char_targets: tuple[str, ...],
+    ) -> list[_Candidate]:
+        """利用月幕游戏检索 + 游戏详情中的角色映射反向查找中文角色。"""
+        try:
+            game_hits = await self.ymgal.search_games(session, game_query, limit=3)
+        except SourceError:
+            self._mark_failed("ymgal")
+            return []
+
+        found: list[_Candidate] = []
+        for g_hit in game_hits[:2]:
+            try:
+                raw = await self.ymgal.get_game_raw(session, g_hit.gid)
+            except SourceError:
+                self._mark_failed("ymgal")
+                return found
+            if not raw:
+                continue
+            game = raw["game"]
+            cid_mapping = raw.get("cidMapping") if isinstance(raw.get("cidMapping"), dict) else {}
+            pid_mapping = raw.get("pidMapping") if isinstance(raw.get("pidMapping"), dict) else {}
+            rels = game.get("characters") if isinstance(game.get("characters"), list) else []
+
+            # 先尝试在 cidMapping 原名中直接命中；若未命中再抽查前 6 个主要角色详情以匹配简体中文名
+            checked_cids: set[int] = set()
+            for rel in rels[:8]:
+                if not isinstance(rel, dict):
+                    continue
+                cid = YmgalClient._parse_int(rel.get("cid"))
+                if cid is None or cid in checked_cids:
+                    continue
+                checked_cids.add(cid)
+                base_entry = cid_mapping.get(str(cid)) or cid_mapping.get(cid)
+                base_name = (
+                    str(base_entry.get("name") or "").strip()
+                    if isinstance(base_entry, dict)
+                    else ""
+                )
+                sim = max((fuzzy_score(t, (base_name,)) for t in char_targets), default=0.0)
+                detail = None
+                if sim < 0.85:
+                    try:
+                        detail = await self.ymgal.get_character_raw(session, cid)
+                    except SourceError:
+                        continue
+                    if not detail:
+                        continue
+                    ext_names = [
+                        str(e.get("name") or "").strip()
+                        for e in (detail.get("extensionName") or [])
+                        if isinstance(e, dict) and e.get("name")
+                    ]
+                    all_names = (
+                        str(detail.get("chineseName") or "").strip(),
+                        str(detail.get("name") or "").strip(),
+                        *ext_names,
+                    )
+                    sim = max((fuzzy_score(t, all_names) for t in char_targets), default=0.0)
+                if sim >= 0.88:
+                    if detail is None:
+                        try:
+                            detail = await self.ymgal.get_character_raw(session, cid)
+                        except SourceError:
+                            detail = None
+                    cv_id = YmgalClient._parse_int(rel.get("cvId"))
+                    cv_entry = (
+                        (pid_mapping.get(str(cv_id)) or pid_mapping.get(cv_id))
+                        if cv_id is not None
+                        else None
+                    )
+                    cv_name = (
+                        str(cv_entry.get("name") or "").strip()
+                        if isinstance(cv_entry, dict)
+                        else ""
+                    )
+                    pos = YmgalClient._parse_int(rel.get("characterPosition"))
+                    role = "主角" if pos == 1 else "主要角色"
+                    found.append(
+                        _Candidate(
+                            dimension=SCOPE_CHARACTER,
+                            source="ymgal",
+                            score=sim,
+                            popularity=120.0,
+                            payload=(cid, detail, base_entry, game, cv_name, role),
+                            matched_label=(
+                                str((detail or {}).get("chineseName") or "").strip()
+                                or base_name
+                            ),
+                        )
+                    )
+                    break
+            if found:
+                break
+        return found
 
     async def _search_ymgal_candidates(
         self,
@@ -1052,6 +1303,109 @@ class GalgameAggregator:
                 )
         return None
 
+    async def _enrich_vndb_character_with_ymgal(
+        self, session: aiohttp.ClientSession, profile: CharacterProfile
+    ) -> CharacterProfile:
+        """在多源聚合模式下，借助关联主作品从月幕补齐 VNDB 角色的中文名、中文简介与立绘。"""
+        if self._in_cooldown("ymgal") or not profile.appearances:
+            return profile
+        if (
+            has_chinese_chars(profile.name)
+            and profile.description
+            and not needs_chinese_translation(profile.description)
+        ):
+            return profile
+
+        top_app = profile.appearances[0]
+        game_query = top_app.original_title or top_app.title
+        if not game_query:
+            return profile
+        expected_game = (top_app.title, top_app.original_title)
+        char_targets = tuple(n for n in (profile.name, profile.original_name) if n)
+
+        try:
+            hits = await self.ymgal.search_games(session, game_query, limit=5)
+            best_hit = max(
+                hits,
+                key=lambda h: max(
+                    fuzzy_score(h.name, expected_game),
+                    fuzzy_score(h.chinese_name, expected_game),
+                ),
+                default=None,
+            )
+            if best_hit is None:
+                return profile
+            if (
+                max(
+                    fuzzy_score(best_hit.name, expected_game),
+                    fuzzy_score(best_hit.chinese_name, expected_game),
+                )
+                < 0.85
+            ):
+                return profile
+            raw = await self.ymgal.get_game_raw(session, best_hit.gid)
+            if not raw:
+                return profile
+            self._mark_ok("ymgal")
+            cid_mapping = raw.get("cidMapping") if isinstance(raw.get("cidMapping"), dict) else {}
+            matched_cid: Optional[int] = None
+            for cid_str, entry in cid_mapping.items():
+                if not isinstance(entry, dict):
+                    continue
+                ename = str(entry.get("name") or "").strip()
+                if any(fuzzy_score(t, (ename,)) >= 0.85 for t in char_targets):
+                    matched_cid = YmgalClient._parse_int(cid_str)
+                    break
+            if matched_cid is None:
+                return profile
+            detail = await self.ymgal.get_character_raw(session, matched_cid)
+            if not detail:
+                return profile
+
+            cn_name = str(detail.get("chineseName") or "").strip()
+            orig = str(detail.get("name") or "").strip()
+            ym_intro = clean_plain_text(str(detail.get("introduction") or ""))
+            ym_img = str(detail.get("mainImg") or "").strip()
+            gender_map = {1: "男", 2: "女", 3: "双性"}
+            ym_gender = gender_map.get(detail.get("gender"), "")
+            ym_bday = ""
+            raw_bday = str(detail.get("birthday") or "").strip()
+            if len(raw_bday) >= 10 and raw_bday[4] == "-" and raw_bday[7] == "-":
+                try:
+                    m, d = int(raw_bday[5:7]), int(raw_bday[8:10])
+                    if 1 <= m <= 12 and 1 <= d <= 31:
+                        ym_bday = f"{m}月{d}日"
+                except ValueError:
+                    pass
+
+            new_name = cn_name if (cn_name and has_chinese_chars(cn_name)) else profile.name
+            new_orig = orig or profile.original_name
+            if normalize_for_match(new_orig) == normalize_for_match(new_name):
+                new_orig = profile.original_name
+            new_desc = (
+                ym_intro
+                if ym_intro
+                and (not profile.description or needs_chinese_translation(profile.description))
+                else (profile.description or ym_intro)
+            )
+            ym_url = f"{YMGAL_BASE}/CA{matched_cid}"
+            return replace(
+                profile,
+                name=new_name,
+                original_name=new_orig,
+                gender=profile.gender or ym_gender,
+                birthday=profile.birthday or ym_bday,
+                description=new_desc,
+                image_url=ym_img or profile.image_url,
+                sources=tuple(dict.fromkeys((YMGAL_SOURCE_NAME, *profile.sources))),
+                source_urls=tuple(
+                    dict.fromkeys(((YMGAL_SOURCE_NAME, ym_url), *profile.source_urls))
+                ),
+            )
+        except SourceError:
+            self._mark_failed("ymgal")
+        return profile
+
     async def _enrich_vndb_character_with_bangumi(
         self, session: aiohttp.ClientSession, profile: CharacterProfile
     ) -> CharacterProfile:
@@ -1116,7 +1470,58 @@ class GalgameAggregator:
             if profile is None:
                 return None
             if self._is_multi_source():
+                profile = await self._enrich_vndb_character_with_ymgal(session, profile)
                 profile = await self._enrich_vndb_character_with_bangumi(session, profile)
+            return LookupResult(
+                match_type=MATCH_CHARACTER_PROFILE,
+                matched_label=profile.name,
+                character=profile,
+            )
+
+        if cand.source == "ymgal":
+            cid, detail, base_entry, game, cv_name, role = cand.payload
+            d = detail if isinstance(detail, dict) else {}
+            b = base_entry if isinstance(base_entry, dict) else {}
+            orig_name = str(d.get("name") or b.get("name") or "").strip()
+            cn_name = str(d.get("chineseName") or "").strip()
+            display = cn_name or orig_name
+            if not display:
+                return None
+            gender_map = {1: "男", 2: "女", 3: "双性"}
+            gender = gender_map.get(d.get("gender"), "")
+            birthday = ""
+            raw_bday = str(d.get("birthday") or "").strip()
+            if len(raw_bday) >= 10 and raw_bday[4] == "-" and raw_bday[7] == "-":
+                try:
+                    m, day = int(raw_bday[5:7]), int(raw_bday[8:10])
+                    if 1 <= m <= 12 and 1 <= day <= 31:
+                        birthday = f"{m}月{day}日"
+                except ValueError:
+                    pass
+            g_cn = str(game.get("chineseName") or "").strip()
+            g_orig = str(game.get("name") or "").strip()
+            gid = YmgalClient._parse_int(game.get("gid"))
+            appearance = CharacterAppearance(
+                title=g_cn or g_orig,
+                original_title=g_orig,
+                release_date=str(game.get("releaseDate") or "").strip(),
+                role=role,
+                source_url=f"{YMGAL_BASE}/GA{gid}" if gid is not None else "",
+            )
+            ym_url = f"{YMGAL_BASE}/CA{cid}"
+            profile = CharacterProfile(
+                name=display,
+                original_name=orig_name if normalize_for_match(orig_name) != normalize_for_match(display) else "",
+                cv=cv_name,
+                gender=gender,
+                birthday=birthday,
+                description=clean_plain_text(str(d.get("introduction") or "")),
+                image_url=str(d.get("mainImg") or b.get("mainImg") or "").strip(),
+                is_nsfw_image=False,
+                appearances=(appearance,),
+                sources=(YMGAL_SOURCE_NAME,),
+                source_urls=((YMGAL_SOURCE_NAME, ym_url),),
+            )
             return LookupResult(
                 match_type=MATCH_CHARACTER_PROFILE,
                 matched_label=profile.name,
@@ -1237,7 +1642,8 @@ class GalgameAggregator:
 
         async def _fetch(target_url: str) -> Optional[bytes]:
             session = await self._get_session()
-            timeout = aiohttp.ClientTimeout(total=self.settings.request_timeout)
+            total = self.settings.request_timeout
+            timeout = aiohttp.ClientTimeout(total=total, sock_connect=min(total, 6))
             headers = {
                 "User-Agent": _USER_AGENT,
                 "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",

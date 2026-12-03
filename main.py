@@ -90,6 +90,10 @@ class JimiGalgamePlugin(Star):
             ttl_seconds=max(self.settings.query_ttl_minutes, 60) * 60.0,
             max_entries=128,
         )
+        self._alias_cache: TTLCache[tuple[list[str], list[str]]] = TTLCache(
+            ttl_seconds=max(self.settings.query_ttl_minutes, 60) * 60.0,
+            max_entries=128,
+        )
 
     @staticmethod
     def _usage_text() -> str:
@@ -177,9 +181,14 @@ class JimiGalgamePlugin(Star):
             return
 
         parsed = ParsedQuery(scope=scope, keyword=cleaned)
+        resolver = (
+            (lambda sc, kw: self._resolve_query_aliases(event, sc, kw))
+            if self.settings.enable_llm_translate
+            else None
+        )
         async with self._query_slots:
             try:
-                result = await self.aggregator.lookup(parsed)
+                result = await self.aggregator.lookup(parsed, alias_resolver=resolver)
             except SourceError as exc:
                 logger.warning(f"{PLUGIN_NAME}查询上游失败（{scope}:{cleaned}）：{exc}")
                 yield event.plain_result(
@@ -290,6 +299,61 @@ class JimiGalgamePlugin(Star):
                 logger.warning(f"{PLUGIN_NAME}调用 text_chat 翻译失败：{exc}")
 
         return ""
+
+    async def _resolve_query_aliases(
+        self, event: AstrMessageEvent, scope: str, keyword: str
+    ) -> tuple[list[str], list[str]]:
+        """借助大模型将中文角色名/外号/作品简称转为日文原名、罗马音与代表作品线索，用于回查真实数据库。"""
+        cache_key = f"{scope}|{normalize_for_match(keyword)}"
+        cached = self._alias_cache.get(cache_key)
+        if cached is not None:
+            return cached
+
+        if scope == SCOPE_CHARACTER:
+            system_prompt = (
+                "你是一位熟悉 Galgame（视觉小说）文化与数据库（VNDB/月幕/Bangumi）的专家。"
+                "用户会输入一个中文 Galgame 角色名或常用外号（如「丛雨」「幼刀」「亚托莉」「樱小路露娜」）。"
+                "请识别其中最知名、玩家最常指代的 Galgame 角色，并输出严格 JSON："
+                '{"names": ["日文原名(片假名或日文汉字)", "英文或罗马音名"], "works": ["代表作品中文名或原名"]}。'
+                "若它不是任何已知的 Galgame 角色（例如纯热血少年漫角色），返回 {\"names\": [], \"works\": []}。"
+                "只输出合法 JSON，不要输出任何额外解释。"
+            )
+            user_prompt = f"中文角色名/外号：{keyword}"
+        elif scope == SCOPE_STUDIO:
+            system_prompt = (
+                "你熟悉日本与中文 Galgame 制作会社/社团。用户输入中文社团名或昵称时，"
+                '请输出严格 JSON：{"names": ["社团日文原名", "英文名"], "works": []}。'
+                "若不认识，返回 {\"names\": [], \"works\": []}。只输出 JSON。"
+            )
+            user_prompt = f"制作会社名：{keyword}"
+        else:
+            system_prompt = (
+                "你熟悉 Galgame（视觉小说）作品译名与外号（如「罚抄」=Rewrite）。"
+                '请输出严格 JSON：{"names": ["作品日文原名", "英文/官方名"], "works": []}。'
+                "若不认识，返回 {\"names\": [], \"works\": []}。只输出 JSON。"
+            )
+            user_prompt = f"作品名称/外号：{keyword}"
+
+        raw_reply = await self._call_astrbot_llm(event, system_prompt, user_prompt)
+        parsed_obj = _parse_json_object(raw_reply)
+        if not parsed_obj:
+            return [], []
+
+        raw_names = parsed_obj.get("names")
+        raw_works = parsed_obj.get("works")
+        names = (
+            [str(x).strip() for x in raw_names if isinstance(x, str) and x.strip()][:3]
+            if isinstance(raw_names, list)
+            else []
+        )
+        works = (
+            [str(x).strip() for x in raw_works if isinstance(x, str) and x.strip()][:2]
+            if isinstance(raw_works, list)
+            else []
+        )
+        result = (names, works)
+        self._alias_cache.set(cache_key, result)
+        return result
 
     async def _translate_result_if_needed(
         self, event: AstrMessageEvent, result: LookupResult
@@ -752,4 +816,5 @@ class JimiGalgamePlugin(Star):
 
     async def terminate(self):
         self._translation_cache.clear()
+        self._alias_cache.clear()
         await self.aggregator.close()
